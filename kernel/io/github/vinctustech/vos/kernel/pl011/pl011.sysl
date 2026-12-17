@@ -1,4 +1,4 @@
-module vos.pl011
+module io.github.vinctustech.vos.kernel.pl011
 
 import sysl.raw.ptr_cast
 

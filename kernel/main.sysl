@@ -1,7 +1,7 @@
 // VOS — a microkernel for aarch64 on QEMU's `virt` machine.
 
-import vos.pl011.put_str
-import vos.psci.system_off
+import io.github.vinctustech.vos.kernel.pl011.put_str
+import io.github.vinctustech.vos.kernel.psci.system_off
 import sysl.raw.ptr_cast
 
 extern __bss_start: u8
