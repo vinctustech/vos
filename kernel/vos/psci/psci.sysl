@@ -1,0 +1,27 @@
+module vos.psci
+
+import vos.pl011.put_str
+
+// The Power State Coordination Interface, which QEMU's `virt` machine answers itself. Its conduit is
+// `hvc` when the guest runs at EL1 with no EL2 beneath it, as under HVF and TCG's default.
+
+private const SYSTEM_OFF: u64 = 0x8400_0008
+
+// QEMU exits when this is answered; should it return, the processor waits forever.
+system_off() -> never
+    val id = SYSTEM_OFF
+    asm
+        [aarch64]
+            "hvc #0"
+            in id : "x0"
+        [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+    loop
+        asm
+            [aarch64] "wfi"
+            [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+
+// The standard library's `exit`, which `panic` ends in. A kernel has nothing to return to.
+@export("exit")
+kernel_exit(code: int) -> never
+    put_str("vos: stopped\n")
+    system_off()

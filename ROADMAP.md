@@ -22,7 +22,7 @@ Every place sysl cannot cleanly express what VOS needs is recorded in `FINDINGS.
 | Process | An address space and a handle table |
 | Thread | A register context running in a process |
 | Port | A message endpoint |
-| Region | A run of physical pages that can be mapped and shared |
+| Region | A run of physical pages that can be mapped, shared, or copied on write |
 
 ### Handles
 
@@ -34,6 +34,10 @@ port revokes it for every holder, whose next `call` fails.
 
 The kernel owns a physical page allocator and fixed-size pools for processes, threads and ports,
 sized at boot. Every allocating call can return `NoMemory`, and each process has a quota.
+
+**Copy-on-write.** `process_clone` creates a process whose address space maps the caller's pages
+read-only in both. A write fault copies the page for the writer and remaps it writable. This is
+what `fork` is built on; the new process starts with no handles except those the caller names.
 
 ### IPC
 
@@ -49,7 +53,7 @@ Synchronous, QNX-style:
 
 | Group | Calls |
 |---|---|
-| Processes and threads | `process_create`, `thread_create`, `thread_start`, `thread_exit`, `yield` |
+| Processes and threads | `process_create`, `process_clone`, `thread_create`, `thread_start`, `thread_exit`, `yield` |
 | Memory | `region_alloc`, `map`, `unmap` |
 | IPC | `port_create`, `call`, `receive`, `reply`, `notify`, `wait` (with timeout) |
 | Handles and devices | `handle_close`, `handle_dup`, `irq_bind`, `irq_ack` |
@@ -64,11 +68,15 @@ device's MMIO range and binds its interrupt to a port. A driver is an ordinary p
 
 | Server | Role |
 |---|---|
-| `init` | ELF loading, handing out device handles, the name service |
-| `console` | UART driver |
+| `init` | ELF loading, the spawn service, handing out device handles, the name service |
+| `console` | UART driver, transmit and receive |
 | `fs` | KFS and FAT, with the virtio-blk driver in the same process at first |
 | `input` | virtio keyboard and tablet |
 | `display` | `ramfb` or virtio-gpu driver, and the compositor |
+| `posix` | Process IDs, process groups, signal routing and terminals for POSIX programs |
+
+`init`'s spawn service starts an ELF program and passes it the handles it should hold: its console,
+its root and working directories, and any pipe ends.
 
 ### File I/O
 
@@ -94,20 +102,74 @@ Metadata (`open`, `stat`, directory listing) is a synchronous `call`.
 - QEMU devices: `ramfb` first, then `virtio-gpu-device` (2D); `virtio-keyboard-device` and
   `virtio-tablet-device` for input; `-display cocoa` on the Mac.
 
+### POSIX
+
+VOS's native interface is handles and IPC, and VOS's own programs use it. POSIX is a personality in
+user space, as on QNX, so existing C programs can be ported. The kernel knows nothing about it.
+
+- **The C library is [yalibc](https://github.com/edadma/yalibc)**, depended on by tag. It is
+  written in C: a portable core (strings, `stdio`, `stdlib`, `math`, `time`, `setjmp`, regular
+  expressions) over a small set of system stubs, which each target supplies in a port.
+- **VOS's port** (`posix/lib`) supplies those stubs over VOS's servers: `open` and `read` go to
+  `fs`, `kill` and `getpid` to the `posix` server, `write` to the console or a pipe ring. Paths
+  resolve against the root-directory handle the process was given; `read` of a cached file uses
+  the mapped cache. It also replaces yalibc's single-process `fork`, `posix_spawn`, signals and
+  threads with real ones. The port lives in VOS because it depends on VOS's protocols.
+- **Missing POSIX functions are added to yalibc**, not to VOS, so every target gets them.
+- **The `posix` server** holds the state POSIX shares between processes: process IDs, parent and
+  child, process groups and sessions, signal routing, and terminals.
+- **`fork` uses copy-on-write.** The C library calls `process_clone`, and the `posix` server
+  records the new process ID and duplicates the parent's descriptors. dash forks for every pipeline
+  stage, subshell and `$(...)`, so `fork` comes before the shell. `posix_spawn` is also provided,
+  for programs that need no copy.
+- **Signals** are delivered by the `posix` server as a message to a signal thread in the process,
+  which the C library runs. A blocked call is interrupted by its server answering `EINTR`.
+- **Pipes** are shared-memory rings.
+- **`/bin/sh` is a port of dash**, not a shell written for VOS. It is small, standalone, and close
+  to the POSIX shell specification.
+- **The interactive shell is [vsh](https://github.com/vinctustech/vsh)**, written in sysl. It only
+  spawns, never forks, so it can run before `fork` exists: built freestanding, its process, file
+  and terminal requests go through hooks that `lib/rt` answers over VOS's servers.
+
 ## Milestones
 
 | # | Milestone | Done when |
 |---|---|---|
-| 0 | Boot, UART, power off | `vos: hello`, QEMU exits |
+| 0 | Boot, UART, power off | `vos: hello`, QEMU exits ✅ |
 | 1 | Exception vectors, GICv3, timer | Timer ticks reach the kernel |
 | 2 | Kernel objects and a first user task | A user task runs and exits |
-| 3 | IPC | A user-space UART server prints for a client |
-| 4 | `init` | ELF loader, device handles, name service |
+| 3 | IPC | A user-space console server prints for a client and delivers typed input |
+| 4 | `init` | ELF loader, spawn service, device handles, name service |
 | 5 | Storage | `fs` reads and writes KFS over virtio-blk, with mapped-cache reads |
 | 6 | Display | `ramfb` shows a test pattern from user space |
 | 7 | Input | Keyboard and pointer events reach a client |
 | 8 | Compositor | Two client windows, focus and dragging |
 | 9 | SMP | Four cores under one kernel lock, then finer locking |
+| 10 | POSIX layer | A ported C program reads and writes files through yalibc and VOS's platform layer |
+| 11 | Copy-on-write `fork` | A forked child writes to its memory and the parent's copy is unchanged |
+| 12 | `/bin/sh` | dash runs a script with pipes, redirection and `$(...)` |
+| 13 | Signals and terminals | Ctrl-C interrupts a running program; job control in dash |
+
+## Layout
+
+The repository is a sysl workspace; each directory below is a package, created when a milestone
+needs it.
+
+```
+kernel/          the microkernel
+abi/             system-call numbers, message layouts and server protocols, shared by both sides
+lib/rt/          user-space runtime: entry, system-call wrappers, IPC helpers, rings
+servers/         init, console, fs, input, display
+posix/server/    the posix server
+posix/lib/       VOS's port of yalibc
+apps/            native VOS programs
+ports/dash/      upstream source pinned by SHA-256, plus VOS's patches
+tools/           host programs, such as the disk image builder
+scripts/         boot-test.sh
+```
+
+What changes with the kernel or the server protocols lives here. What is useful outside VOS lives
+in its own repository and is depended on by tag: `kfs`, `fat`, `yalibc`, `vsh`.
 
 ## Testing
 
@@ -117,4 +179,4 @@ serial transcript. The gate is three runs: HVF, `-O0`, and TCG.
 ## Reuse
 
 Boot, exception vectors, GICv3, timer, PL011, device-tree parsing and the virtio transport come from
-[keel](https://github.com/sysl-lang/keel), adapted. `kfs` and `fat` are used as packages.
+[keel](https://github.com/sysl-lang/keel), adapted. `kfs` and `fat` are used as packages, yalibc as the C library, and vsh as the shell.

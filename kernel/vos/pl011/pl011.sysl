@@ -1,0 +1,36 @@
+module vos.pl011
+
+import sysl.raw.ptr_cast
+
+// The ARM PL011 UART that QEMU's `virt` machine puts at 0x0900_0000. QEMU's model transmits without
+// being configured, so transmitting is: wait for room, write the byte.
+
+private struct Regs
+    dr: volatile u32            // 0x00 data
+    rsr: volatile u32           // 0x04 receive status / error clear
+    reserved: [4]u32            // 0x08 .. 0x17
+    fr: volatile u32            // 0x18 flags
+
+@assert(offsetof(Regs, fr) == 0x18, "UARTFR is at 0x18")
+
+const BASE: usize = 0x0900_0000
+private const FR_TXFF: u32 = 1 << 5     // transmit FIFO full
+
+// The MMU is off, so the physical address is the address.
+private regs() -> *Regs = ptr_cast(BASE)
+
+put_byte(b: u8)
+    val r = regs()
+    while (r.fr & FR_TXFF) != 0 do ()
+    r.dr = u32(b)
+
+put_str(s: string)
+    for b in s.bytes
+        put_byte(b)
+
+// The standard library's `print` writes through C's `putchar`; a freestanding image has no C library,
+// so the UART supplies it.
+@export("putchar")
+putchar(c: int) -> int
+    put_byte(u8(c & 0xff))
+    c

@@ -1,0 +1,20 @@
+// VOS — a microkernel for aarch64, QEMU `virt`.
+
+package {
+  name    = "vos"
+  version = "0.0.1"
+}
+
+// Kernel code never touches the FP/SIMD registers, so exception entry need not save them, and never
+// makes an unaligned access, since with the MMU off all memory is Device memory.
+codegen {
+  general_regs_only = true
+  strict_align      = true
+}
+
+targets {
+  aarch64-freestanding {
+    linker_script = "link.ld"
+    entry         = "_start"
+  }
+}

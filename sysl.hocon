@@ -1,0 +1,4 @@
+// VOS's workspace.
+//
+//   kernel   the kernel (an image QEMU boots)
+workspace = ["kernel"]

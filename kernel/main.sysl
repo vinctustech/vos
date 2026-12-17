@@ -1,0 +1,39 @@
+// VOS — a microkernel for aarch64 on QEMU's `virt` machine.
+
+import vos.pl011.put_str
+import vos.psci.system_off
+import sysl.raw.ptr_cast
+
+extern __bss_start: u8
+extern __bss_end: u8
+
+// QEMU starts the boot processor here at EL1, with the MMU off and no stack. This is assembly rather
+// than a function because a function may save to the stack before its first instruction. x0 holds the
+// device tree's address and is passed through to kmain.
+@section(".text.boot")
+asm
+    [aarch64]
+        ".globl _start"
+        "_start:"
+        "adrp x1, __stack_top"
+        "add x1, x1, :lo12:__stack_top"
+        "mov sp, x1"
+        "b kmain"
+    [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS boots on aarch64 only"
+
+@export("kmain")
+kmain(dtb_pa: u64) -> never
+    zero_bss()
+    put_str("vos: hello\n")
+    val el = (read_sysreg("CurrentEL") >> 2) & 3
+    if el != 1
+        put_str("vos: expected EL1\n")
+    system_off()
+
+private zero_bss()
+    var address = usize(&__bss_start)
+    val end = usize(&__bss_end)
+    while address < end
+        val byte: *u8 = ptr_cast(address)
+        *byte = 0
+        address += 1
