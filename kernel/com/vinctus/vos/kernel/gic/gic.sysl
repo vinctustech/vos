@@ -2,7 +2,7 @@ module com.vinctus.vos.kernel.gic
 
 import com.vinctus.vos.kernel.pl011.put_str
 import com.vinctus.vos.kernel.psci.system_off
-import sysl.raw.ptr_cast
+import com.vinctus.vos.kernel.mm
 
 // The Arm Generic Interrupt Controller, version 3, as QEMU's `virt` machine provides it with
 // `gic-version=3`. Under HVF that is the only GIC there is: QEMU hands the guest the hypervisor's
@@ -13,7 +13,7 @@ import sysl.raw.ptr_cast
 // among them), and the CPU interface, which in GICv3 is the ICC_* system registers rather than
 // memory.
 //
-// The MMU is off, so a physical address is the address, and every access is Device memory.
+// Each part is reached through the kernel's mapping of the device region, as Device memory.
 
 // The distributor: the global enable, and the configuration of the shared peripheral interrupts
 // (SPIs, 32 and up), a bit, two bits or a byte per interrupt in banks of 32-bit registers, and a
@@ -82,12 +82,14 @@ private const PRIORITY: u32 = 0x80
 // What `acknowledge` answers when nothing is pending after all.
 const SPURIOUS: u32 = 1023
 
-// This core's redistributor, found by `init`.
+// This core's redistributor's physical address, found by `init`.
 private var redistributor_base: usize = 0
 
-private distributor() -> *Distributor = ptr_cast(DISTRIBUTOR_BASE)
-private redistributor_control() -> *RedistributorControl = ptr_cast(redistributor_base)
-private redistributor() -> *Redistributor = ptr_cast(redistributor_base + SGI_FRAME)
+private device[T](base: usize) -> *T = mm.io[T](mm.PhysAddr(u64(base)))
+private distributor() -> *Distributor = device[Distributor](DISTRIBUTOR_BASE)
+private redistributor_control() -> *RedistributorControl =
+    device[RedistributorControl](redistributor_base)
+private redistributor() -> *Redistributor = device[Redistributor](redistributor_base + SGI_FRAME)
 
 // MPIDR_EL1's Aff3.Aff2.Aff1.Aff0, in the order GICR_TYPER[63:32] holds them.
 private mpidr_affinity() -> u64
@@ -99,7 +101,7 @@ private find_redistributor() -> usize
     val affinity = mpidr_affinity()
     var base = REDISTRIBUTOR_BASE
     loop
-        val control: *RedistributorControl = ptr_cast(base)
+        val control = device[RedistributorControl](base)
         val typer = control.typer
         if (typer >> 32) == affinity then return base
         if (typer & TYPER_LAST) != 0

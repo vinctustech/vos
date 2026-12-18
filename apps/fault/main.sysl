@@ -1,0 +1,10 @@
+// Write to an address below the program's image, where nothing is mapped. The write is a
+// translation fault at EL0, which the kernel answers by killing this program, so the line after it
+// never prints.
+
+import sysl.raw.ptr_cast
+
+println("fault: writing to an unmapped address")
+val unmapped: *volatile u64 = ptr_cast(usize(0x1000))
+*unmapped = 1
+println("fault: the write did not fault")

@@ -1,0 +1,53 @@
+module com.vinctus.vos.kernel.object
+
+import com.vinctus.vos.kernel.error.Error
+import com.vinctus.vos.kernel.mm
+import sysl.raw.ptr_cast
+
+// A fixed number of slots for one kind of kernel object, in frames taken once at boot and never
+// given back. A slot is taken and released in constant time from a free list, and each slot has a
+// generation, bumped when it is released, so a reference made while the object lived names it and
+// no object that takes its slot later.
+struct Pool[T]
+    slots: *T
+    generations: *u32
+    links: *u32                 // a free slot's successor on the free list
+    capacity: u32
+    first_free: u32             // `capacity` when every slot is in use
+    live: u32
+
+    // Put `value` in a free slot and answer its index, or NoMemory when every slot is in use.
+    take(*self, value: T) -> Result[u32, Error]
+        if self.first_free == self.capacity then return Err(NoMemory)
+        val index = self.first_free
+        self.first_free = self.links[index]
+        self.slots[index] = value
+        self.live += 1
+        Ok(index)
+
+    // Give slot `index` back. References to what it held go stale.
+    release(*self, index: u32)
+        self.generations[index] += 1
+        self.links[index] = self.first_free
+        self.first_free = index
+        self.live -= 1
+
+    // The object in slot `index`.
+    at(*self, index: u32) -> *T = &self.slots[index]
+
+    // Slot `index`'s generation: what a reference to its object made now records.
+    generation(*self, index: u32) -> u32 = self.generations[index]
+
+// A pool of `capacity` slots, every one free, in contiguous frames.
+new_pool[T](capacity: u32) -> Result[Pool[T], Error]
+    val slot_bytes = u64(capacity) * u64(sizeof(T))
+    val bytes = slot_bytes + 8 * u64(capacity)
+    val first = mm.alloc_frames((bytes + mm.PAGE_SIZE - 1) / mm.PAGE_SIZE)?
+    val base = usize(u64(mm.to_virt(mm.frame_address(first))))
+    val slots: *T = ptr_cast(base)
+    val generations: *u32 = ptr_cast(base + usize(slot_bytes))
+    val links: *u32 = ptr_cast(base + usize(slot_bytes) + 4 * usize(capacity))
+    for index in 0..<capacity
+        generations[index] = 0
+        links[index] = index + 1
+    Ok(Pool(slots, generations, links, capacity, 0, 0))

@@ -1,0 +1,7 @@
+module com.vinctus.vos.kernel.error
+
+// Why a kernel operation failed. Each is answered to whoever asked, never a reason to stop the
+// kernel.
+enum Error
+    NoMemory        // no free page, no free pool slot or handle, or the process's quota is spent
+    BadImage        // a program image the kernel cannot load

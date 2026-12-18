@@ -1,0 +1,90 @@
+module com.vinctus.vos.kernel.task
+
+import com.vinctus.vos.kernel.cpu
+
+// Entering user mode, and coming back.
+//
+//   vos_enter_user(kernel, registers)
+//       Save what a call preserves (x19-x30, SP) in *kernel, then `eret` to EL0 with every register
+//       as `registers` has it: x0-x30, then ELR_EL1 (where the thread resumes), SPSR_EL1 and
+//       SP_EL0, the layout of `cpu.Frame`. IRQs are masked first: an interrupt between writing
+//       ELR_EL1 and the `eret` would overwrite it.
+//
+//       SP_EL1 stays where it is, just below the caller's frame on the kernel stack: every
+//       exception the thread takes (a system call, an interrupt, a fault) builds its `cpu.Frame`
+//       there, through the vector table's lower-EL slots.
+//
+//   vos_leave_user(kernel) -> never
+//       Called from inside such an exception, on the same stack, when the thread has ended: load
+//       what `vos_enter_user` saved and return from it. Every frame in between (the vector code's,
+//       `vos_trap`'s, the system call's) is abandoned, so none of them may hold anything that needs
+//       releasing; they hold only raw pointers and integers.
+//
+// `Context`'s offsets are pinned by the `@assert`s below, and `cpu.Frame`'s by trap.sysl's.
+asm
+    [aarch64]
+        ".globl vos_enter_user"
+        "vos_enter_user:"
+        "msr daifset, #2"
+        "mov x9, sp"
+        "stp x19, x20, [x0, #0]"
+        "stp x21, x22, [x0, #16]"
+        "stp x23, x24, [x0, #32]"
+        "stp x25, x26, [x0, #48]"
+        "stp x27, x28, [x0, #64]"
+        "stp x29, x30, [x0, #80]"
+        "str x9, [x0, #{SP}]"
+        "ldp x2, x3, [x1, #{ELR}]"
+        "ldr x4, [x1, #{SP_EL0}]"
+        "msr elr_el1, x2"
+        "msr spsr_el1, x3"
+        "msr sp_el0, x4"
+        "ldp x2, x3, [x1, #16]"
+        "ldp x4, x5, [x1, #32]"
+        "ldp x6, x7, [x1, #48]"
+        "ldp x8, x9, [x1, #64]"
+        "ldp x10, x11, [x1, #80]"
+        "ldp x12, x13, [x1, #96]"
+        "ldp x14, x15, [x1, #112]"
+        "ldp x16, x17, [x1, #128]"
+        "ldp x18, x19, [x1, #144]"
+        "ldp x20, x21, [x1, #160]"
+        "ldp x22, x23, [x1, #176]"
+        "ldp x24, x25, [x1, #192]"
+        "ldp x26, x27, [x1, #208]"
+        "ldp x28, x29, [x1, #224]"
+        "ldr x30, [x1, #240]"
+        "ldp x0, x1, [x1, #0]"
+        "eret"
+        ".globl vos_leave_user"
+        "vos_leave_user:"
+        "ldp x19, x20, [x0, #0]"
+        "ldp x21, x22, [x0, #16]"
+        "ldp x23, x24, [x0, #32]"
+        "ldp x25, x26, [x0, #48]"
+        "ldp x27, x28, [x0, #64]"
+        "ldp x29, x30, [x0, #80]"
+        "ldr x9, [x0, #{SP}]"
+        "mov sp, x9"
+        "ret"
+    [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+
+// What `vos_enter_user` saves of the kernel: the registers a call preserves, x19 to x30, and SP.
+private[task] struct Context
+    registers: [12]u64
+    sp: u64
+
+private const SP: usize = offsetof(Context, sp)
+private const ELR: usize = offsetof(cpu.Frame, elr)
+private const SP_EL0: usize = offsetof(cpu.Frame, sp_el0)
+
+@assert(offsetof(Context, registers) == 0, "x19-x30 are saved from the context's base")
+@assert(SP == 96, "SP follows x30")
+@assert(offsetof(cpu.Frame, spsr) == ELR + 8, "one ldp loads ELR_EL1 and SPSR_EL1")
+@assert(offsetof(cpu.Frame, registers) == 0, "x0-x30 are loaded from the frame's base")
+
+private[task] extern "vos_enter_user" enter_user(kernel: *Context, registers: *cpu.Frame)
+private[task] extern "vos_leave_user" leave_user(kernel: *Context) -> never
+
+// Where `run` is while a thread runs at EL0. One core runs one thread at a time, so there is one.
+private[task] var kernel: Context = Context([0; 12], 0)

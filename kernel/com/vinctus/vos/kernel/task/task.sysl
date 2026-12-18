@@ -1,0 +1,113 @@
+module com.vinctus.vos.kernel.task
+
+import com.vinctus.vos.abi.{BAD_ADDRESS, DEBUG_WRITE, NO_SUCH_CALL, THREAD_EXIT}
+import com.vinctus.vos.kernel.cpu
+import com.vinctus.vos.kernel.error.Error
+import com.vinctus.vos.kernel.loader
+import com.vinctus.vos.kernel.mm
+import com.vinctus.vos.kernel.object
+import com.vinctus.vos.kernel.object.{Exited, Killed, Running, Thread}
+import com.vinctus.vos.kernel.pl011.{put_byte, put_dec, put_hex, put_str}
+
+// Tasks: a process with one thread, made from a program the kernel carries, run at EL0 until its
+// thread ends, then reclaimed. There is no scheduler yet, so the kernel runs one task at a time and
+// waits for it.
+//
+// A task's thread leaves user mode only by exception. A system call returns to it; `thread_exit` or
+// a fault ends it, and the kernel goes back to `run` through `vos_leave_user` (user.sysl).
+
+// How many frames a task's process may hold, tables and pages together: 256 KiB.
+private const TASK_QUOTA: u64 = 64
+
+// The thread running at EL0, or null while the kernel runs for itself.
+private var current: *Thread = null
+
+// Load `image` as a new process with one thread and run it until the thread ends; then reclaim the
+// thread, the process, its address space and its handles. How the thread ended is reported on the
+// console: an exit here, a fault when the thread is killed.
+run_program(image: []const u8) -> Result[unit, Error]
+    val process_index = object.create_process(TASK_QUOTA)?
+    val process = object.process_at(process_index)
+    val loaded = loader.load(image, &process.space, &process.quota) match
+        Ok(loaded) -> loaded
+        Err(error) ->
+            object.destroy_process(process_index)
+            return Err(error)
+    val thread_index = object.create_thread(process_index, loaded.entry, loaded.stack_top) match
+        Ok(index) -> index
+        Err(error) ->
+            object.destroy_process(process_index)
+            return Err(error)
+
+    run(object.thread_at(thread_index), process)
+
+    val thread = object.thread_at(thread_index)
+    if thread.state == Exited
+        put_str("vos: task ")
+        put_dec(process.id)
+        put_str(" exited with status ")
+        put_dec(thread.status)
+        put_str("\n")
+    object.destroy_thread(thread_index)
+    object.destroy_process(process_index)
+    Ok(())
+
+// Run `thread` at EL0 in its process's address space until it ends.
+private run(thread: *Thread, process: *object.Process)
+    thread.state = Running
+    current = thread
+    mm.switch_ttbr0(mm.ttbr0_of(&process.space))
+    enter_user(&kernel, &thread.registers)
+    mm.switch_ttbr0(mm.kernel_ttbr0())
+    current = null
+
+// A system call from the running thread: the number in x8, the arguments from x0, the answer to x0.
+system_call(frame: *cpu.Frame)
+    val number = frame.registers[8]
+    if number == THREAD_EXIT
+        end_current(Exited, frame.registers[0])
+    else if number == DEBUG_WRITE
+        frame.registers[0] = answer(debug_write(frame.registers[0], frame.registers[1]))
+    else
+        frame.registers[0] = answer(NO_SUCH_CALL)
+
+// An answer as x0 holds it: a negative error is its two's complement.
+private answer(value: i64) -> u64 = u64.wrap(value)
+
+// TEMPORARY: removed once milestone 3's console server exists, when a program prints by IPC.
+// Write `length` bytes of the running thread's memory from `address` to the console, a page at a
+// time, once every byte is known to be readable user memory.
+private debug_write(address: u64, length: u64) -> i64
+    val space = &object.process_at(current.process).space
+    if !mm.user_range(space, address, length, false) then return BAD_ADDRESS
+    var done: u64 = 0
+    while done < length
+        val at = address + done
+        val room = mm.PAGE_SIZE - (at & (mm.PAGE_SIZE - 1))
+        val chunk = if length - done < room then length - done else room
+        val bytes = mm.user_byte(space, at)
+        for offset in 0..<chunk
+            put_byte(bytes[offset])
+        done += chunk
+    i64(length)
+
+// Kill the running thread for a fault: `cause` names the exception and `address` is where it was.
+// The report is one line, and the kernel carries on.
+kill(cause: string, address: u64) -> never
+    put_str("vos: task ")
+    put_dec(object.process_at(current.process).id)
+    put_str(" killed: ")
+    put_str(cause)
+    put_str(" at ")
+    put_hex(address)
+    put_str("\n")
+    end_current(Killed, 0)
+
+// Whether a thread is running at EL0, and so whether an exception from a lower level is one of its.
+running() -> bool = current != null
+
+// End the running thread in `state`, recording `status`, and go back to `run`.
+private end_current(state: object.ThreadState, status: u64) -> never
+    current.state = state
+    current.status = status
+    leave_user(&kernel)

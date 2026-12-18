@@ -1,0 +1,37 @@
+module com.vinctus.vos.kernel.rt
+
+// The C symbols a freestanding image has to define for itself: LLVM turns a loop that zeroes or
+// copies memory, and a structure assignment, into calls to these, as any C compiler does.
+//
+// They are ordinary loops. Code compiled for a freestanding target is `no-builtins`, so LLVM does
+// not recognise a loop here as a `memset` and call the function from inside itself.
+
+@export("memset")
+memory_set(destination: *u8, value: int, count: usize) -> *u8
+    for index in 0..<count
+        destination[index] = u8(value)
+    destination
+
+@export("memcpy")
+memory_copy(destination: *u8, source: *const u8, count: usize) -> *u8
+    for index in 0..<count
+        destination[index] = source[index]
+    destination
+
+@export("memmove")
+memory_move(destination: *u8, source: *const u8, count: usize) -> *u8
+    if usize(destination) < usize(source)
+        for index in 0..<count
+            destination[index] = source[index]
+    else
+        var index = count
+        while index > 0
+            index -= 1
+            destination[index] = source[index]
+    destination
+
+@export("memcmp")
+memory_compare(left: *const u8, right: *const u8, count: usize) -> int
+    for index in 0..<count
+        if left[index] != right[index] then return int(left[index]) - int(right[index])
+    0

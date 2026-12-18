@@ -1,0 +1,6 @@
+// VOS's system-call interface: the numbers and answers the kernel and a user program agree on.
+
+package {
+  name    = "abi"
+  version = "0.0.1"
+}

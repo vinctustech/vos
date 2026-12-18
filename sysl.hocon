@@ -1,4 +1,7 @@
 // VOS's workspace.
 //
-//   kernel   the kernel (an image QEMU boots)
-workspace = ["kernel"]
+//   kernel       the kernel (an image QEMU boots), which carries the programs in apps/
+//   abi          system-call numbers and errors, shared by the kernel and user space
+//   lib/rt       a user program's runtime: its entry, system-call wrappers, `putchar` and `exit`
+//   apps/<name>  one user program each, linked by lib/rt/user.ld
+workspace = ["kernel", "abi", "lib/rt", "apps/*"]

@@ -1,6 +1,6 @@
 module com.vinctus.vos.kernel.pl011
 
-import sysl.raw.ptr_cast
+import com.vinctus.vos.kernel.mm
 
 // The ARM PL011 UART that QEMU's `virt` machine puts at 0x0900_0000. QEMU's model transmits without
 // being configured, so transmitting is: wait for room, write the byte.
@@ -16,8 +16,8 @@ private struct Regs
 const BASE: usize = 0x0900_0000
 private const FR_TXFF: u32 = 1 << 5     // transmit FIFO full
 
-// The MMU is off, so the physical address is the address.
-private regs() -> *Regs = ptr_cast(BASE)
+// The registers, through the kernel's device mapping.
+private regs() -> *Regs = mm.io[Regs](mm.PhysAddr(u64(BASE)))
 
 put_byte(b: u8)
     val r = regs()
@@ -48,8 +48,8 @@ put_dec(value: u64)
     for position in index..<20
         put_byte(digits[position])
 
-// The standard library's `print` writes through C's `putchar`; a freestanding image has no C library,
-// so the UART supplies it.
+// The standard library's `print` writes through C's `putchar`; a freestanding image has no C
+// library, so the UART supplies it.
 @export("putchar")
 putchar(c: int) -> int
     put_byte(u8(c & 0xff))

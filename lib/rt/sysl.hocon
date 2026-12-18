@@ -1,0 +1,12 @@
+// VOS's user-space runtime: a program's entry, its system-call wrappers, and the C symbols the
+// standard library reaches (`putchar`, `exit`). Every program in apps/ depends on it and links with
+// its user.ld.
+
+package {
+  name    = "rt"
+  version = "0.0.1"
+}
+
+dependencies {
+  abi { workspace = true }
+}

@@ -1,8 +1,10 @@
 module com.vinctus.vos.kernel.trap
 
+import com.vinctus.vos.kernel.cpu.Frame
 import com.vinctus.vos.kernel.gic
 import com.vinctus.vos.kernel.pl011.{put_dec, put_hex, put_str}
 import com.vinctus.vos.kernel.psci.system_off
+import com.vinctus.vos.kernel.task
 import com.vinctus.vos.kernel.timer
 
 // Exception entry. The processor jumps to `VBAR_EL1` plus a fixed offset chosen by what happened
@@ -15,10 +17,12 @@ import com.vinctus.vos.kernel.timer
 // `vos_trap(frame, slot)`, and restores everything from the frame, `ELR_EL1` and `SPSR_EL1`
 // included, so a handler that changes `frame.elr` changes where `eret` returns to.
 //
-// The frame's size and where the tail saves x30, ELR, SPSR and SP_EL0 are `Frame`'s own, written in
-// as `{FRAME}`, `{X30}` and `{SPSR}`; each `stp` stores a pair, which the `@assert`s below hold
-// adjacent. x0-x29 go at their index times eight, `Frame.registers` starting the frame. The kernel
-// is compiled `general_regs_only`, so no FP/SIMD register needs saving.
+// The frame (`cpu.Frame`) is the saved state of whatever the exception interrupted: the kernel, or
+// a thread at EL0, whose `SP_EL0` it holds too. Its size and where the tail saves x30, ELR, SPSR
+// and SP_EL0 are written in as `{FRAME}`, `{X30}` and `{SPSR}`; each `stp` stores a pair, which the
+// `@assert`s below hold adjacent. x0-x29 go at their index times eight, `Frame.registers` starting
+// the frame. The kernel and its programs are compiled `general_regs_only`, so no FP/SIMD register
+// needs saving.
 @align(2048)
 @section(".text.vectors")
 asm
@@ -82,14 +86,6 @@ asm
 // The table's first instruction. Only its address is ever taken.
 extern vos_vectors: u8
 
-// What the entry code saved, in the order it saved it: x0 to x30, then where the exception was
-// taken (`ELR_EL1`), the PSTATE it interrupted (`SPSR_EL1`), and the EL0 stack pointer (`SP_EL0`).
-struct Frame
-    registers: [31]u64
-    elr: u64
-    spsr: u64
-    sp_el0: u64
-
 private const FRAME: usize = sizeof(Frame)
 private const X30: usize = offsetof(Frame, registers) + 30 * 8
 private const SPSR: usize = offsetof(Frame, spsr)
@@ -99,9 +95,12 @@ private const SPSR: usize = offsetof(Frame, spsr)
 @assert(offsetof(Frame, elr) == X30 + 8, "one stp saves x30 and ELR_EL1")
 @assert(offsetof(Frame, sp_el0) == SPSR + 8, "one stp saves SPSR_EL1 and SP_EL0")
 
-// The slots the kernel takes an exception in: it runs at EL1 on SP_EL1, the second group of four.
+// The slots exceptions arrive in: the kernel's own at EL1 on SP_EL1, the second group of four, and
+// a thread's at EL0 in AArch64, the third.
 private const SYNC_CURRENT: u64 = 4
 private const IRQ_CURRENT: u64 = 5
+private const SYNC_LOWER: u64 = 8
+private const IRQ_LOWER: u64 = 9
 
 // `ESR_EL1`, as its fields. The struct is the 64-bit register: the first field is the low bits.
 @packed
@@ -172,10 +171,12 @@ breakpoint()
 // leaves in `frame` is what the interrupted code resumes with.
 @export("vos_trap")
 vos_trap(frame: *Frame, slot: u64)
-    if slot == IRQ_CURRENT
+    if slot == IRQ_CURRENT || slot == IRQ_LOWER
         interrupt()
     else if slot == SYNC_CURRENT
         synchronous(frame)
+    else if slot == SYNC_LOWER && task.running()
+        from_user(frame)
     else
         put_str("vos: exception in vector slot ")
         put_dec(slot)
@@ -215,6 +216,17 @@ private synchronous(frame: *Frame)
             put_hex(u64(syndrome.ec))
     details(raw, frame)
     system_off()
+
+// A synchronous exception from the thread running at EL0: a system call, which returns to it, or a
+// fault, which kills it and leaves the kernel running.
+private from_user(frame: *Frame)
+    val syndrome = Syndrome::Bits(read_sysreg("esr_el1"))
+    ExceptionClass.try(syndrome.ec) match
+        Some(Svc) -> task.system_call(frame)
+        Some(InstructionAbortLower) -> task.kill("InstructionAbortLower", read_sysreg("far_el1"))
+        Some(DataAbortLower) -> task.kill("DataAbortLower", read_sysreg("far_el1"))
+        Some(known) -> task.kill(ExceptionClass::Image(known), frame.elr)
+        None -> task.kill("an unnamed exception class", frame.elr)
 
 // The rest of a report's line: the syndrome, where the exception was taken, and the faulting
 // address.

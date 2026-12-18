@@ -1,0 +1,95 @@
+module com.vinctus.vos.kernel.mm
+
+import com.vinctus.vos.kernel.cpu
+
+// A translation table: 512 descriptors, one 4 KiB page, aligned to its size.
+@align(4096)
+struct Table
+    entries: [512]u64
+
+@assert(sizeof(Table) == 4096, "a translation table is one 4 KiB page")
+
+// Where the kernel's own tables come from, before there is a page allocator: a fixed pool in
+// `.bss`. The boot maps use seven (three for the identity map, four for the kernel's) and the empty
+// TTBR0 table one more.
+private const POOL: usize = 10
+
+private var pool: [POOL]Table
+
+private var pool_used: usize = 0
+
+// A zeroed table, and its physical address. The pointer is valid at whatever addresses the code is
+// running at: before the MMU is on, `&pool[i]` is physical, after it is virtual.
+new_table() -> (*Table, PhysAddr)
+    if pool_used == POOL then halt()
+    val table: *Table = &pool[pool_used]
+    pool_used += 1
+    (table, phys_of(usize(table)))
+
+// The pool table at a physical address: every table of the kernel's maps came from the pool.
+private table_at(p: PhysAddr) -> *Table
+    val first = phys_of(usize(&pool[0]))
+    val index = usize((u64(p) - u64(first)) / 4096)
+    if u64(p) < u64(first) || index >= pool_used then halt()
+    &pool[index]
+
+// Discard any cached copy of the tables handed out so far. They were written with the MMU off,
+// straight to memory, and the walker reads them through the data cache.
+invalidate_pool()
+    val line = cpu.data_cache_line()
+    var address = u64(phys_of(usize(&pool[0])))
+    val end = address + u64(pool_used) * 4096
+    while address < end
+        cpu.invalidate_dcache_line(address)
+        address += line
+
+// The bytes one entry covers at each level, and which bits of a virtual address index each level.
+private block_size(level: u64) -> u64 = u64(1) << (39 - 9 * level)
+
+private[mm] index(va: u64, level: u64) -> usize = usize((va >> (39 - 9 * level)) & 511)
+
+private aligned(address: u64, size: u64) -> bool = address & (size - 1) == 0
+
+// Whether one block of `size` bytes can map `va` to `pa` with `remaining` bytes still to map.
+private fits(va: u64, pa: u64, remaining: u64, size: u64) -> bool =
+    aligned(va, size) && aligned(pa, size) && remaining >= size
+
+// Map `length` bytes at `va` to `pa`, using the largest blocks that fit: 1 GiB, 2 MiB, else 4 KiB
+// pages. Every address and the length must be page aligned. Tables are taken from the pool as
+// needed.
+map_range(root: *Table, va: VirtAddr, pa: PhysAddr, length: u64, prot: Prot)
+    var done: u64 = 0
+    while done < length
+        val v = va + done
+        val p = pa + done
+        var level: u64 = 1
+        while level < 3 && !fits(u64(v), u64(p), length - done, block_size(level))
+            level += 1
+        set_leaf(root, v, p, level, prot)
+        done += block_size(level)
+
+// Write one block or page descriptor, walking down from `root` and adding tables where an entry is
+// still invalid. An existing block on the way down is a mistake in the caller's map.
+private set_leaf(root: *Table, va: VirtAddr, pa: PhysAddr, level: u64, prot: Prot)
+    var table = root
+    var current: u64 = 0
+    while current < level
+        val slot = &table.entries[index(u64(va), current)]
+        if *slot == 0
+            val (next, next_pa) = new_table()
+            *slot = table_desc(next_pa).bits
+            table = next
+        else
+            val descriptor = TableDesc::Bits(*slot)
+            if descriptor.table != 1 then halt()
+            table = table_at(frame_address(descriptor.next))
+        current += 1
+    table.entries[index(u64(va), level)] = leaf_desc(pa, prot, level).bits
+
+// Stop for good. Nothing here can print: before the MMU is on the UART is not where the kernel's
+// mapping of it says.
+private halt() -> never
+    loop
+        asm
+            [aarch64] "wfe"
+            [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"

@@ -1,0 +1,4 @@
+// VOS's first user program. It runs at EL0 in an address space of its own and prints through the
+// kernel's temporary `debug_write` (com.vinctus.vos.rt).
+
+println("hello from user space")

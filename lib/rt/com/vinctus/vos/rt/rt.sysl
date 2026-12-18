@@ -1,0 +1,82 @@
+module com.vinctus.vos.rt
+
+// A VOS program's runtime.
+//
+// The kernel enters a program at `_start`, at EL0, with its stack pointer set and every other
+// register zero. `start` calls the program through C's `main`, the symbol the compiler gives a
+// program's top-level statements, and ends the thread with whatever it answered.
+
+import com.vinctus.vos.abi.{DEBUG_WRITE, THREAD_EXIT}
+
+@section(".text.start")
+asm
+    [aarch64]
+        ".globl _start"
+        "_start:"
+        "bl vos_user_start"
+        "brk #0"
+    [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+
+// The program, as the compiler builds it. The manifest's entry is `_start`, so `main` is an
+// ordinary symbol this runtime calls.
+// A program has no arguments yet, so it is given none.
+extern "main" program_main(count: int, arguments: **u8) -> int
+
+@export("vos_user_start")
+start() -> never = exit(program_main(0, null))
+
+// End the calling thread with `status`. The kernel does not return from the call; the `brk` after
+// it stops a thread it somehow did.
+thread_exit(status: u64) -> never
+    val number = THREAD_EXIT
+    asm
+        [aarch64]
+            "svc #0"
+            in number : "x8"
+            in status : "x0"
+        [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+    loop
+        asm
+            [aarch64] "brk #1"
+            [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+
+// Write `length` bytes from `address` to the console, answering the count or a negative error.
+// TEMPORARY: removed with the kernel's `debug_write` once milestone 3's console server exists.
+debug_write(address: *u8, length: u64) -> i64
+    val number = DEBUG_WRITE
+    var answer: i64 = 0
+    asm
+        [aarch64]
+            "svc #0"
+            in number : "x8"
+            in address : "x0"
+            in length : "x1"
+            out answer : "x0"
+        [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+    answer
+
+// The standard library's `print` writes through C's `putchar`. Bytes collect in a line and go to
+// the kernel at a newline or when the line is full.
+private const LINE: usize = 256
+private var line: [LINE]u8
+private var used: usize = 0
+
+@export("putchar")
+putchar(c: int) -> int
+    line[used] = u8(c & 0xff)
+    used += 1
+    if c == 10 || used == LINE then flush()
+    c
+
+// Hand whatever `print` has collected to the kernel.
+flush()
+    if used == 0 then return
+    val _ = debug_write(&line[0], u64(used))
+    used = 0
+
+// The standard library's `exit`, which `panic` and a failed `unwrap` end in, and where `start`
+// ends.
+@export("exit")
+exit(code: int) -> never
+    flush()
+    thread_exit(u64.wrap(code))

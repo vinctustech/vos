@@ -5,11 +5,24 @@ package {
   version = "0.0.1"
 }
 
-// Kernel code never touches the FP/SIMD registers, so exception entry need not save them, and never
-// makes an unaligned access, since with the MMU off all memory is Device memory.
+// Kernel code never touches the FP/SIMD registers, so exception entry need not save them, and
+// never makes an unaligned access: the boot code runs with the MMU off, where all memory is Device
+// memory.
 codegen {
   general_regs_only = true
   strict_align      = true
+}
+
+// The kernel has no heap: its objects come from fixed-size pools and its memory from the page
+// allocator, both of which answer NoMemory rather than stopping the kernel, and a sysl allocation
+// cannot fail that way.
+capabilities {
+  heap = false
+}
+
+// The system-call numbers, which user programs build against too.
+dependencies {
+  abi { workspace = true }
 }
 
 targets {

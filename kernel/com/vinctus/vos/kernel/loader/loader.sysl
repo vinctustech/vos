@@ -1,0 +1,143 @@
+module com.vinctus.vos.kernel.loader
+
+import com.vinctus.vos.kernel.cpu
+import com.vinctus.vos.kernel.error.Error
+import com.vinctus.vos.kernel.mm
+import sysl.raw.ptr_cast
+
+// The kernel's loader for the programs it carries in its image: a static aarch64 ELF executable
+// (ELF-64 Object File Format; the AArch64 ELF ABI) linked at the addresses it runs at
+// (lib/rt/user.ld). Each PT_LOAD segment is mapped where it says, with the permissions it asks for,
+// and filled from the file; every other program header is ignored. Milestone 4's `init` loads every
+// later program itself.
+
+struct ElfHeader
+    ident: [16]u8               // 0x7f 'E' 'L' 'F', class, data (byte order), version, ABI, padding
+    kind: u16                   // e_type: 2 is ET_EXEC
+    machine: u16                // e_machine: 183 is EM_AARCH64
+    version: u32
+    entry: u64
+    phoff: u64                  // where the program headers are
+    shoff: u64
+    flags: u32
+    ehsize: u16
+    phentsize: u16              // the size of one program header
+    phnum: u16                  // how many there are
+    shentsize: u16
+    shnum: u16
+    shstrndx: u16
+
+struct ProgramHeader
+    kind: u32                   // p_type: 1 is PT_LOAD
+    flags: u32                  // p_flags: 1 execute, 2 write, 4 read
+    offset: u64                 // where the segment's bytes are in the file
+    vaddr: u64                  // where they go
+    paddr: u64
+    filesz: u64                 // how many bytes the file holds
+    memsz: u64                  // how many the segment occupies; the rest is zero (.bss)
+    align: u64
+
+@assert(sizeof(ElfHeader) == 64, "Elf64_Ehdr is 64 bytes")
+@assert(sizeof(ProgramHeader) == 56, "Elf64_Phdr is 56 bytes")
+@assert(offsetof(ElfHeader, entry) == 24, "e_entry is at 24")
+@assert(offsetof(ElfHeader, phnum) == 56, "e_phnum is at 56")
+@assert(offsetof(ProgramHeader, memsz) == 40, "p_memsz is at 40")
+
+private const ET_EXEC: u16 = 2
+private const EM_AARCH64: u16 = 183
+private const PT_LOAD: u32 = 1
+private const PF_X: u32 = 1
+private const PF_W: u32 = 2
+private const MAX_SEGMENTS: u16 = 16
+
+// Where a loaded program starts, and the top of its stack.
+struct Loaded
+    entry: u64
+    stack_top: u64
+
+// A `T` laid out in `bytes` at `at`, copied out byte by byte, which assumes nothing about the
+// alignment of `bytes`. None when it would run past the end.
+private read_at[T](bytes: []const u8, at: u64) -> Option[T]
+    val size = u64(sizeof(T))
+    if at > u64(bytes.len) || size > u64(bytes.len) - at then return None
+    var out: T
+    val destination: *u8 = ptr_cast(&out)
+    for offset in 0..<size
+        destination[usize(offset)] = bytes[usize(at + offset)]
+    Some(out)
+
+// The program header numbered `number`.
+private program_header(image: []const u8, header: ElfHeader,
+        number: u64) -> Result[ProgramHeader, Error]
+    read_at[ProgramHeader](image, header.phoff + number * 56) match
+        Some(program) -> Ok(program)
+        None -> Err(BadImage)
+
+// Load `image` into `space`, every frame charged to `quota`: each PT_LOAD segment at its address,
+// the file's bytes copied and the rest zeroed, writable only if the segment says so and executable
+// only if it says that, never both; then the stack. What is mapped before a failure stays in the
+// space, which its process gives back when it is destroyed.
+load(image: []const u8, space: *mm.Space, quota: *mm.Quota) -> Result[Loaded, Error]
+    val header = read_at[ElfHeader](image, 0) match
+        Some(header) -> header
+        None -> return Err(BadImage)
+    val magic = (header.ident[0] == 0x7f && header.ident[1] == u8('E')
+        && header.ident[2] == u8('L') && header.ident[3] == u8('F'))
+    val native = (header.ident[4] == 2 && header.ident[5] == 1 && header.kind == ET_EXEC
+        && header.machine == EM_AARCH64)
+    val segments = header.phentsize == 56 && header.phnum != 0 && header.phnum <= MAX_SEGMENTS
+    if !magic || !native || !segments then return Err(BadImage)
+
+    var entry_found = false
+    for number in 0..<u64(header.phnum)
+        val program = program_header(image, header, number)?
+        if program.kind != PT_LOAD then continue
+        load_segment(image, program, space, quota)?
+        val end = program.vaddr + program.memsz
+        if program.flags & PF_X != 0 && header.entry >= program.vaddr && header.entry < end
+            entry_found = true
+    if !entry_found then return Err(BadImage)
+
+    var page = mm.stack_bottom()
+    while page < mm.USER_STACK_TOP
+        val _ = mm.map_user_page(space, page, mm.UserProt(true, false), quota)?
+        page += mm.PAGE_SIZE
+
+    cpu.sync_icache()
+    Ok(Loaded(header.entry, mm.USER_STACK_TOP))
+
+// One segment, mapped and filled.
+private load_segment(image: []const u8, program: ProgramHeader, space: *mm.Space,
+        quota: *mm.Quota) -> Result[unit, Error]
+    if program.memsz == 0 then return Ok(())
+    val inside_file = (program.filesz <= program.memsz && program.offset <= u64(image.len)
+        && program.filesz <= u64(image.len) - program.offset)
+    val inside_user = (program.vaddr >= mm.USER_BASE && program.vaddr < mm.USER_LIMIT
+        && program.memsz <= mm.USER_LIMIT - program.vaddr)
+    val write = program.flags & PF_W != 0
+    val exec = program.flags & PF_X != 0
+    if !inside_file || !inside_user || (write && exec) then return Err(BadImage)
+
+    var page = program.vaddr & ~(mm.PAGE_SIZE - 1)
+    val last = program.vaddr + program.memsz
+    val file_end = program.vaddr + program.filesz
+    while page < last
+        val pa = mm.map_user_page(space, page, mm.UserProt(write, exec), quota)?
+        // The part of the file that lands in this page; a fresh frame is already zero, and a page
+        // shared with the previous segment keeps what that one put there.
+        val from = if page > program.vaddr then page else program.vaddr
+        val to = if page + mm.PAGE_SIZE < file_end then page + mm.PAGE_SIZE else file_end
+        val destination: *u8 = ptr_cast(usize(u64(mm.to_virt(pa))))
+        var address = from
+        while address < to
+            val source = program.offset + (address - program.vaddr)
+            destination[usize(address - page)] = image[usize(source)]
+            address += 1
+        if exec
+            val line = cpu.data_cache_line()
+            var offset: u64 = 0
+            while offset < mm.PAGE_SIZE
+                cpu.clean_dcache_line(u64(mm.to_virt(pa)) + offset)
+                offset += line
+        page += mm.PAGE_SIZE
+    Ok(())

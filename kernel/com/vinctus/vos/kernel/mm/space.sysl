@@ -1,0 +1,190 @@
+module com.vinctus.vos.kernel.mm
+
+import com.vinctus.vos.kernel.cpu
+import com.vinctus.vos.kernel.error.Error
+import sysl.raw.ptr_cast
+
+// User address spaces: the low half, TTBR0, one per process.
+//
+//   0 .. USER_BASE                     never mapped, so a null pointer and anything near it faults
+//   USER_BASE .. USER_LIMIT            the program's segments, where its image says (lib/rt/user.ld
+//                                      links at USER_BASE)
+//   stack_bottom() - PAGE_SIZE         a guard page: never mapped, so running off the stack faults
+//   stack_bottom() .. USER_STACK_TOP   the stack, USER_STACK_PAGES pages, mapped from the start
+//   USER_STACK_TOP .. 2^48             unmapped
+//
+// Every page is mapped from a frame of its own, with user access, never executable at EL1, and
+// not-global: its translations are tagged with the space's ASID, so switching between processes
+// changes TTBR0 and flushes nothing. The tables themselves are frames too, reached through the
+// kernel's linear map of RAM (`to_virt`). Every frame a space holds, table or page, is charged to
+// its process's quota, and all of them go back when the space is freed.
+//
+// The kernel runs with TTBR0 at `empty_root`, a table with nothing in it, and ASID 0, which no
+// process is given: the low half faults while no process runs.
+
+const USER_BASE: u64 = 0x40_0000                    // 4 MiB
+const USER_LIMIT: u64 = 0x4000_0000                 // 1 GiB: where a program's segments must end
+const USER_STACK_TOP: u64 = 0x1_0000_0000           // 4 GiB
+const USER_STACK_PAGES: u64 = 8                     // 32 KiB
+
+stack_bottom() -> u64 = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE
+
+// How many frames a process may hold, and how many it does.
+struct Quota
+    limit: u64
+    used: u64
+
+// Count one more frame against `quota`, or answer NoMemory when it is spent.
+private charge(quota: *Quota) -> Result[unit, Error]
+    if quota.used >= quota.limit then return Err(NoMemory)
+    quota.used += 1
+    Ok(())
+
+private refund(quota: *Quota) = quota.used -= 1
+
+// One process's translation tables.
+struct Space
+    root: PhysAddr              // the level-0 table
+    asid: u64                   // 1..255
+    pages: u64                  // pages mapped, tables not counted
+
+// What a user page allows. Every user page is readable; whether it may be written or executed is
+// the segment's to say.
+struct UserProt
+    write: bool
+    exec: bool
+
+// A space with nothing mapped, tagged `asid`, its root table charged to `quota`.
+new_space(asid: u64, quota: *Quota) -> Result[Space, Error]
+    val root = charged_zeroed_frame(quota)?
+    Ok(Space(root, asid, 0))
+
+// What TTBR0 holds while the space's process runs.
+ttbr0_of(space: *Space) -> u64 = Ttbr(0, 0, frame_of(space.root), u16(space.asid)).bits
+
+// Load TTBR0: a process's (`ttbr0_of`) or the kernel's empty one (`kernel_ttbr0`). The tags keep
+// the spaces' translations apart, so nothing is flushed.
+switch_ttbr0(value: u64)
+    write_sysreg("ttbr0_el1", value)
+    isb()
+
+// Map one page at `va` (page aligned) to a new zeroed frame charged to `quota`, and answer the
+// frame. A page already mapped there keeps its frame and is widened to allow whatever `prot` allows
+// besides: two segments may share a page.
+map_user_page(space: *Space, va: u64, prot: UserProt, quota: *Quota) -> Result[PhysAddr, Error]
+    val slot = leaf_slot(space, va, quota)?
+    if *slot != 0
+        val old = LeafDesc::Bits(*slot)
+        val write = old.ap == UserRw || prot.write
+        val exec = old.uxn == 0 || prot.exec
+        val access = if write then UserRw else UserRo
+        *slot = (old with { ap = access, uxn = if exec then 0 else 1 }).bits
+        cpu.flush_tlb_asid(space.asid)
+        return Ok(frame_address(old.oa))
+    val pa = charged_zeroed_frame(quota)?
+    *slot = user_leaf(pa, prot).bits
+    space.pages += 1
+    cpu.publish_tables()
+    Ok(pa)
+
+// Where `va` leads in this space, if a page is mapped there: the physical address of the byte, and
+// whether a user program may write it. A walk of the space's own tables, which is what a system
+// call checks a pointer against.
+user_translate(space: *Space, va: u64) -> Option[(PhysAddr, bool)]
+    if va >= USER_STACK_TOP then return None
+    var table = table_of(space.root)
+    var level: u64 = 0
+    while level < 3
+        val word = table.entries[index(va, level)]
+        if word == 0 then return None
+        table = table_of(frame_address(TableDesc::Bits(word).next))
+        level += 1
+    val word = table.entries[index(va, 3)]
+    if word == 0 then return None
+    val leaf = LeafDesc::Bits(word)
+    Some((frame_address(leaf.oa) + (va & (PAGE_SIZE - 1)), leaf.ap == UserRw))
+
+// Whether all of `length` bytes from `va` are user memory of this space: inside the user range with
+// no wrap around, every page mapped, and writable where `write` asks.
+user_range(space: *Space, va: u64, length: u64, write: bool) -> bool
+    if length == 0 then return true
+    if va >= USER_STACK_TOP || length > USER_STACK_TOP - va then return false
+    var page = va & ~(PAGE_SIZE - 1)
+    while page < va + length
+        val allowed = user_translate(space, page) match
+            Some((_, writable)) -> writable || !write
+            None -> false
+        if !allowed then return false
+        page += PAGE_SIZE
+    true
+
+// The kernel's view of user byte `va`, which `user_range` has found mapped.
+user_byte(space: *Space, va: u64) -> *u8 = user_translate(space, va) match
+    Some((pa, _)) -> ptr_cast(usize(u64(to_virt(pa))))
+    None -> panic("vos: a user page went away under the kernel")
+
+// Give every frame of the space back, its pages, its tables and its root, refunding `quota` for
+// each, after flushing whatever translations are still cached under its ASID. The space must not be
+// running.
+free_space(space: *Space, quota: *Quota)
+    free_level(space.root, 0, quota)
+    cpu.flush_tlb_asid(space.asid)
+    space.pages = 0
+
+private free_level(table: PhysAddr, level: u64, quota: *Quota)
+    val entries = table_of(table)
+    for slot in 0..<512
+        val word = entries.entries[slot]
+        if word == 0 then continue
+        if level == 3
+            free_frame(LeafDesc::Bits(word).oa)
+            refund(quota)
+        else
+            free_level(frame_address(TableDesc::Bits(word).next), level + 1, quota)
+    free_frame(frame_of(table))
+    refund(quota)
+
+// The level-3 entry for `va`, adding the tables on the way down, each charged to `quota`.
+private leaf_slot(space: *Space, va: u64, quota: *Quota) -> Result[*u64, Error]
+    var table = table_of(space.root)
+    var level: u64 = 0
+    while level < 3
+        val slot = &table.entries[index(va, level)]
+        if *slot == 0
+            val next = charged_zeroed_frame(quota)?
+            *slot = table_desc(next).bits
+            table = table_of(next)
+        else
+            table = table_of(frame_address(TableDesc::Bits(*slot).next))
+        level += 1
+    Ok(&table.entries[index(va, 3)])
+
+// A table, or any frame, through the kernel's linear map of RAM.
+private table_of(p: PhysAddr) -> *Table = ptr_cast(usize(u64(to_virt(p))))
+
+// A zeroed frame, charged to `quota`; nothing is charged when there is no frame.
+private charged_zeroed_frame(quota: *Quota) -> Result[PhysAddr, Error]
+    charge(quota)?
+    val frame = alloc_frame() match
+        Ok(f) -> f
+        Err(e) ->
+            refund(quota)
+            return Err(e)
+    val pa = frame_address(frame)
+    val table = table_of(pa)
+    for slot in 0..<512
+        table.entries[slot] = 0
+    Ok(pa)
+
+// A page descriptor for user memory: Normal, inner shareable, readable at EL0, never executable at
+// EL1, and tagged with the ASID.
+private user_leaf(pa: PhysAddr, prot: UserProt) -> LeafDesc
+    val access = if prot.write then UserRw else UserRo
+    val uxn = if prot.exec then u1(0) else u1(1)
+    LeafDesc(1, 1, Normal, 0, access, Inner, 1, 1, frame_of(pa), 0, 0, 0, 0, 1, uxn, 0, 0)
+
+// The empty level-0 table the kernel runs with in TTBR0, made by `drop_identity`.
+private[mm] var empty_root: PhysAddr = PhysAddr(0)
+
+// The TTBR0 value naming the empty table, with ASID 0.
+kernel_ttbr0() -> u64 = Ttbr(0, 0, frame_of(empty_root), 0).bits

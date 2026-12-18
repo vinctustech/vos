@@ -1,5 +1,7 @@
 module com.vinctus.vos.kernel.timer
 
+import sysl.sync.{Atomic, Ordering}
+
 // The EL1 virtual timer of the Arm generic timer. It counts the system counter at `CNTFRQ_EL0`
 // ticks a second and raises private interrupt 27 when its countdown (`CNTV_TVAL_EL0`) reaches zero.
 // The virtual timer is the one both accelerators give the guest: under HVF it is the hypervisor's
@@ -8,10 +10,10 @@ module com.vinctus.vos.kernel.timer
 // The timer's interrupt ID at the GIC.
 const IRQ: u32 = 27
 
-// Timer interrupts taken since `start`. The interrupt handler writes it and the boot path polls it,
-// so every access is a real load or store. With the MMU off all memory is Device memory, where
-// `Atomic`'s exclusive load and store fault, and one core needs no more than this.
-var ticks: volatile u64 = 0
+// Timer interrupts taken since `start`. The interrupt handler adds to it and the boot path reads
+// it. It is in Normal memory, where `Atomic`'s exclusive load and store work, and an `Atomic` is
+// what it stays when a second core reads it.
+var ticks: Atomic[u64] = Atomic(0)
 
 // How many counter ticks one period is; set by `start`.
 private var period: u64 = 0
@@ -31,7 +33,7 @@ private set_control(bits: u64)
 
 // Raise the timer's interrupt `hertz` times a second.
 start(hertz: u64)
-    ticks = 0
+    ticks.store(0, Ordering.Relaxed)
     period = frequency() / hertz
     set_countdown(period)
     set_control(1)
@@ -42,5 +44,5 @@ stop() = set_control(0)
 // The timer's interrupt: count it and begin the next period, without which the condition stays met
 // and the interrupt stays raised.
 interrupt()
-    ticks += 1
+    val _ = ticks.add(1, Ordering.Relaxed)
     set_countdown(period)

@@ -1,28 +1,46 @@
-/* VOS's image, for QEMU `virt`. RAM begins at 0x4000_0000 and QEMU puts the device tree at its start,
-   so the image is loaded 2 MiB in, where the 1 MiB tree fits below it. The MMU is off, so the image
-   is linked at the address it is loaded at. */
+/* VOS's image, for QEMU `virt`. RAM begins at 0x4000_0000 and QEMU puts the device tree at its
+   start, so the image is loaded 2 MiB in, where the 1 MiB tree fits below it.
+
+   It is LINKED in the high half, at KERNEL_BASE plus that physical address
+   (com.vinctus.vos.kernel.mm has the map), and LOADED at the physical address: each section's AT()
+   is its address minus KERNEL_BASE. QEMU loads by the physical addresses and, since the entry point
+   lies in an executable segment whose virtual and physical addresses differ, starts at `_start`'s
+   physical address.
+
+   The boundaries the kernel maps with different permissions are page aligned: text (read-only,
+   executable), read-only data (the user programs the kernel carries among it), then data, .bss, an
+   unmapped guard page and the boot stack (read-write, never executable). */
 
 ENTRY(_start)
 
+KERNEL_BASE = 0xFFFF000000000000;   /* com.vinctus.vos.kernel.mm.KERNEL_BASE */
+LOAD_ADDRESS = 0x40200000;
+
 SECTIONS
 {
-    . = 0x40200000;
+    . = KERNEL_BASE + LOAD_ADDRESS;
     __image_start = .;
 
-    .text : {
+    .text : AT(ADDR(.text) - KERNEL_BASE) {
         KEEP(*(.text.boot))
         *(.text .text.*)
     }
 
-    .rodata : {
+    . = ALIGN(4096);
+    __text_end = .;
+
+    .rodata : AT(ADDR(.rodata) - KERNEL_BASE) {
         *(.rodata .rodata.*)
     }
 
-    .got : {
+    .got : AT(ADDR(.got) - KERNEL_BASE) {
         *(.got .got.plt)
     }
 
-    .data : {
+    . = ALIGN(4096);
+    __rodata_end = .;
+
+    .data : AT(ADDR(.data) - KERNEL_BASE) {
         *(.data .data.*)
     }
 
@@ -34,7 +52,11 @@ SECTIONS
         __bss_end = .;
     }
 
-    .stack (NOLOAD) : ALIGN(4096) {
+    . = ALIGN(4096);
+    __stack_guard = .;
+    . += 4096;
+
+    .stack (NOLOAD) : {
         . += 0x10000;
         __stack_top = .;
     }
@@ -47,3 +69,6 @@ SECTIONS
         *(.eh_frame .eh_frame_hdr)
     }
 }
+
+ASSERT(__image_end <= KERNEL_BASE + 0x40400000,
+       "VOS's image has to end inside the second 2 MiB of RAM, which the kernel maps page by page")

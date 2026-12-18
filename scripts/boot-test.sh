@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Build VOS, boot it under QEMU, and check the serial transcript.
+# Build VOS's user programs and kernel, boot it under QEMU, and check the serial transcript.
 #
 #   scripts/boot-test.sh
 #   VOS_OPT=-O0 scripts/boot-test.sh
 #   VOS_ACCEL=tcg scripts/boot-test.sh
 #   VOS_SYSL=/path/to/bin/sysl scripts/boot-test.sh
 #
-# VOS_OUT=<dir> builds and runs outside scratch/; VOS_TIMEOUT bounds the boot (default 30 s).
+# The programs in apps/ are built into build/apps/, where the kernel embeds them from. VOS_OUT=<dir>
+# puts the kernel and the boot log outside scratch/; VOS_TIMEOUT bounds the boot (default 30 s).
 # QEMU ignores SIGALRM, so a watchdog loop kills it rather than `timeout`.
 
 set -euo pipefail
@@ -22,6 +23,10 @@ out=${VOS_OUT:-$root/scratch}
 expected=(
     "vos: 10 timer ticks"
     "vos: breakpoint trapped"
+    "hello from user space"
+    "vos: task 1 exited with status 0"
+    "fault: writing to an unmapped address"
+    "vos: task 2 killed: DataAbortLower at 0x0000000000001000"
     "vos: hello"
 )
 
@@ -32,6 +37,11 @@ forbidden=(
     "vos: exception"
     "vos: unexpected interrupt"
     "vos: no GIC redistributor"
+    "vos: the UART is not mapped as Device memory"
+    "vos: no memory for the object pools"
+    "vos: could not start"
+    "vos: leaked"
+    "fault: the write did not fault"
 )
 
 mkdir -p "$out"
@@ -39,6 +49,12 @@ elf=$out/vos.elf
 log=$out/boot.log
 
 echo "--- building ($accel${opt:+, $opt}) ---"
+mkdir -p "$root/build/apps"
+for app in "$root"/apps/*/; do
+    name=$(basename "$app")
+    "$compiler" build --target aarch64-freestanding ${opt:+$opt} \
+        -o "$root/build/apps/$name.elf" "$app"
+done
 "$compiler" build --target aarch64-freestanding ${opt:+$opt} -o "$elf" "$root/kernel"
 
 if [[ $accel == hvf ]]; then

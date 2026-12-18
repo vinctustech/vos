@@ -1,0 +1,51 @@
+module com.vinctus.vos.kernel.cpu
+
+// The processor state the kernel saves and the maintenance it does on the translation machinery.
+// Registers are read and written with the `read_sysreg`/`write_sysreg` built-ins, and barriers and
+// TLB and cache maintenance are the `dsb`, `isb`, `tlbi`, `dc` and `ic` built-ins.
+
+// What exception entry saves (com.vinctus.vos.kernel.trap), in the order it saves it: x0 to x30,
+// then where the exception was taken (`ELR_EL1`), the PSTATE it interrupted (`SPSR_EL1`), and the
+// EL0 stack pointer (`SP_EL0`). A thread's registers at EL0 have the same layout, so the code
+// entering user mode loads them as the exception return does.
+struct Frame
+    registers: [31]u64
+    elr: u64
+    spsr: u64
+    sp_el0: u64
+
+// Forget every EL1 translation this core has cached, wait for that, and refetch.
+flush_tlb()
+    dsb(ishst)
+    tlbi(vmalle1)
+    dsb(nsh)
+    isb()
+
+// Forget every cached translation tagged `asid`, before the ASID is given to another process.
+flush_tlb_asid(asid: u64)
+    dsb(ishst)
+    tlbi(aside1is, asid << 48)
+    dsb(ish)
+    isb()
+
+// Make translation table writes visible to the walker before the next instruction uses them.
+publish_tables()
+    dsb(ishst)
+    isb()
+
+// Write the data cache line holding `address` back as far as instruction fetches see, for code the
+// kernel copied in through a data mapping.
+clean_dcache_line(address: u64) = dc(cvau, address)
+
+// Discard the instruction caches after `clean_dcache_line` over new code, and refetch.
+sync_icache()
+    dsb(ish)
+    ic(ialluis)
+    dsb(ish)
+    isb()
+
+// Discard the data cache line holding `address`, so the next cacheable read goes to memory.
+invalidate_dcache_line(address: u64) = dc(ivac, address)
+
+// CTR_EL0: DminLine [19:16] is log2 of the smallest data cache line, in words.
+data_cache_line() -> u64 = u64(4) << ((read_sysreg("ctr_el0") >> 16) & 0xf)

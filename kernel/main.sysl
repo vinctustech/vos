@@ -1,66 +1,137 @@
 // VOS — a microkernel for aarch64 on QEMU's `virt` machine.
 
+import com.vinctus.vos.kernel.dtb
 import com.vinctus.vos.kernel.gic
+import com.vinctus.vos.kernel.mm
+import com.vinctus.vos.kernel.object
+import com.vinctus.vos.kernel.pl011
 import com.vinctus.vos.kernel.pl011.{put_dec, put_str}
 import com.vinctus.vos.kernel.psci.system_off
+import com.vinctus.vos.kernel.rt
+import com.vinctus.vos.kernel.task
 import com.vinctus.vos.kernel.timer
 import com.vinctus.vos.kernel.trap
 import sysl.raw.ptr_cast
+import sysl.sync.Ordering
 
-extern __bss_start: u8
-extern __bss_end: u8
-
-// QEMU starts the boot processor here at EL1, with the MMU off and no stack. This is assembly rather
-// than a function because a function may save to the stack before its first instruction. x0 holds the
-// device tree's address and is passed through to kmain.
+// QEMU loads the image at its physical addresses and starts the boot processor at `_start`'s
+// physical address, at EL1 with the MMU off and no stack. The image is linked in the high half
+// (com.vinctus.vos.kernel.mm), so until the MMU is on only PC-relative addressing is right.
+//
+// `_start` gives the processor a stack at its physical address and calls `vos_boot`, which builds
+// the page tables and turns the MMU on, mapping the kernel high and RAM at its own addresses too.
+// It answers the distance between the two, which moves the stack pointer to the stack's high-half
+// address; kmain is then entered at the address it was linked at, through an absolute literal. x0
+// at entry (a device tree's address, under Linux's boot protocol) is kept in x19, which `vos_boot`
+// preserves, and handed to kmain.
+//
+// It is assembly rather than a function because a function may save to the stack before its first
+// instruction.
 @section(".text.boot")
 asm
     [aarch64]
         ".globl _start"
         "_start:"
-        "adrp x1, __stack_top"
-        "add x1, x1, :lo12:__stack_top"
-        "mov sp, x1"
-        "b kmain"
+        "mov x19, x0"
+        "adrp x0, __stack_top"
+        "add x0, x0, :lo12:__stack_top"
+        "mov sp, x0"
+        "bl vos_boot"
+        "add sp, sp, x0"
+        "mov x0, x19"
+        "ldr x1, =kmain"
+        "br x1"
+        ".ltorg"
     [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS boots on aarch64 only"
 
 // The timer's rate, and how many of its interrupts the boot waits for.
 private const TICK_HERTZ: u64 = 100
 private const BOOT_TICKS: u64 = 10
 
+// The programs the kernel carries until milestone 4's `init` loads them: each an ELF image that
+// scripts/boot-test.sh builds into build/apps/ before the kernel.
+private val hello_program = embed("../build/apps/hello.elf")
+private val fault_program = embed("../build/apps/fault.elf")
+
 @export("kmain")
 kmain(dtb_pa: u64) -> never
-    zero_bss()
+    mm.drop_identity()
     val el = (read_sysreg("CurrentEL") >> 2) & 3
     if el != 1
         put_str("vos: expected EL1\n")
+    init_memory(dtb_pa)
+    check_device_memory()
+
     trap.install()
     gic.init()
     gic.enable(timer.IRQ)
     timer.start(TICK_HERTZ)
-    wait_for_ticks(BOOT_TICKS)
+    val ticks = wait_for_ticks(BOOT_TICKS)
     timer.stop()
     put_str("vos: ")
-    put_dec(timer.ticks)
+    put_dec(ticks)
     put_str(" timer ticks\n")
     trap.breakpoint()
+
+    if object.init_pools().is_err()
+        put_str("vos: no memory for the object pools\n")
+        system_off()
+    val free_frames = mm.frames_free()
+    run(hello_program, "hello")
+    run(fault_program, "fault")
+    if mm.frames_free() != free_frames || object.live_objects() != 0
+        put_str("vos: leaked ")
+        put_dec(free_frames - mm.frames_free())
+        put_str(" frames and ")
+        put_dec(u64(object.live_objects()))
+        put_str(" objects\n")
+
     put_str("vos: hello\n")
     system_off()
 
-// Sleep until the timer has ticked `count` times, and answer with IRQs masked. The count is tested
-// with IRQs masked, so a tick cannot arrive between the test and the `wfi` and leave it sleeping;
-// `wfi` wakes on the pending interrupt, which is taken once IRQs are unmasked.
-private wait_for_ticks(count: u64)
+// Run one of the programs the kernel carries as a task, reporting a program that could not start.
+private run(program: []const u8, name: string)
+    if task.run_program(program).is_err()
+        put_str("vos: could not start ")
+        put_str(name)
+        put_str("\n")
+
+// Sleep until the timer has ticked `count` times, and answer with IRQs masked how many times it
+// has. The count is tested with IRQs masked, so a tick cannot arrive between the test and the `wfi`
+// and leave it sleeping; `wfi` wakes on the pending interrupt, which is taken once IRQs are
+// unmasked.
+private wait_for_ticks(count: u64) -> u64
     loop
         trap.mask_irqs()
-        if timer.ticks >= count then return
+        val seen = timer.ticks.load(Ordering.Acquire)
+        if seen >= count then return seen
         trap.wait_for_interrupt()
         trap.unmask_irqs()
 
-private zero_bss()
-    var address = usize(&__bss_start)
-    val end = usize(&__bss_end)
-    while address < end
-        val byte: *u8 = ptr_cast(address)
-        *byte = 0
-        address += 1
+// Give the page allocator every frame of RAM that the image and the device tree do not occupy.
+// RAM's size comes from the device tree's `/memory` node; the boot maps cover `mm.RAM_SIZE`, so a
+// machine with more than that uses only that much.
+//
+// Where the tree is: a kernel booted by Linux's arm64 protocol is handed its address in x0. QEMU
+// does that only for a Linux `Image`; for an ELF image it leaves x0 zero and puts the tree at the
+// start of RAM, which QEMU's `virt` documentation promises for a bare-metal guest. So zero means
+// the start of RAM.
+private init_memory(x0_at_entry: u64)
+    val dtb_pa = if x0_at_entry != 0 then x0_at_entry else mm.RAM_BASE
+    val blob: *u8 = ptr_cast(usize(u64(mm.to_virt(mm.PhysAddr(dtb_pa)))))
+    val tree_size = dtb.total_size(blob) match
+        Some(size) -> size
+        None -> panic("vos: no device tree where the boot protocol says one is")
+    val ram = dtb.ram(blob) match
+        Some(ram) -> ram
+        None -> panic("vos: the device tree has no /memory node")
+    val size = if ram.size > mm.RAM_SIZE then mm.RAM_SIZE else ram.size
+    val reserved: [2](mm.PhysAddr, u64) = [(mm.PhysAddr(dtb_pa), tree_size), mm.image_range()]
+    mm.init_frames(mm.PhysAddr(ram.base), size, reserved[0..<2])
+
+// QEMU does not model memory types, so a UART mapped as Normal memory would still print. The MMU's
+// own answer for the UART's address is what says it is mapped as a device.
+private check_device_memory()
+    val attribute = mm.attribute_of(mm.to_virt(mm.PhysAddr(u64(pl011.BASE))))
+    if attribute != Some(mm.DEVICE_ATTR)
+        put_str("vos: the UART is not mapped as Device memory\n")

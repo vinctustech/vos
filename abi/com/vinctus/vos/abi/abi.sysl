@@ -1,0 +1,19 @@
+module com.vinctus.vos.abi
+
+// VOS's system calls. A program makes one with `svc #0`: the call's number in x8 and its arguments
+// in x0 to x5. The answer comes back in x0, a negative value being one of the errors below; every
+// other register is preserved.
+//
+// Number 0 names no call, so a register left at zero is refused rather than taken for one.
+
+// thread_exit(status) -> never: end the calling thread. Its process ends with its last thread, and
+// the kernel reports `status`.
+const THREAD_EXIT: u64 = 1
+
+// debug_write(address, length) -> length: write `length` bytes from `address` to the console.
+// TEMPORARY: removed once milestone 3's console server exists, when a program prints by IPC.
+const DEBUG_WRITE: u64 = 0xff00
+
+// The errors x0 can answer.
+const NO_SUCH_CALL: i64 = -1        // x8 names no call
+const BAD_ADDRESS: i64 = -2         // an argument names memory the caller may not use that way

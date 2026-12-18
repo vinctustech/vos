@@ -1,0 +1,30 @@
+module com.vinctus.vos.kernel.boot
+
+// What the image does for itself before the kernel proper runs: zero `.bss`, build the page tables
+// and turn the MMU on. All of it runs with the MMU off, at the image's physical load address,
+// though the image is linked in the high half, so nothing here may use an absolute address it did
+// not convert, and nothing here prints.
+
+import com.vinctus.vos.kernel.mm
+import sysl.raw.ptr_cast
+
+extern __bss_start: u8
+extern __bss_end: u8
+
+// Called by `_start` on the boot stack, at physical addresses. Answers how far the kernel's virtual
+// addresses are from its physical ones, which `_start` adds to the stack pointer before branching
+// to kmain's high-half address.
+@export("vos_boot")
+vos_boot() -> u64
+    zero_bss()
+    mm.enable(mm.build_boot_maps())
+    mm.KERNEL_BASE
+
+// Zero `.bss`, which the image does not carry, at its physical address.
+private zero_bss()
+    var address = u64(mm.phys_of(usize(&__bss_start)))
+    val end = u64(mm.phys_of(usize(&__bss_end)))
+    while address < end
+        val byte: *u8 = ptr_cast(usize(address))
+        *byte = 0
+        address += 1

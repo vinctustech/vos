@@ -2,8 +2,8 @@ module com.vinctus.vos.kernel.psci
 
 import com.vinctus.vos.kernel.pl011.put_str
 
-// The Power State Coordination Interface, which QEMU's `virt` machine answers itself. Its conduit is
-// `hvc` when the guest runs at EL1 with no EL2 beneath it, as under HVF and TCG's default.
+// The Power State Coordination Interface, which QEMU's `virt` machine answers itself. Its conduit
+// is `hvc` when the guest runs at EL1 with no EL2 beneath it, as under HVF and TCG's default.
 
 private const SYSTEM_OFF: u64 = 0x8400_0008
 

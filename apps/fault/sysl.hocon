@@ -1,0 +1,23 @@
+// A user program that writes where it has no memory, which a program may not: the kernel kills it
+// and carries on.
+
+package {
+  name    = "fault"
+  version = "0.0.1"
+}
+
+dependencies {
+  rt { workspace = true }
+}
+
+// The kernel saves no FP/SIMD registers and leaves the unit trapping at EL0.
+codegen {
+  general_regs_only = true
+}
+
+targets {
+  aarch64-freestanding {
+    linker_script = "../../lib/rt/user.ld"
+    entry         = "_start"
+  }
+}

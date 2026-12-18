@@ -1,0 +1,57 @@
+module com.vinctus.vos.kernel.object
+
+import com.vinctus.vos.kernel.error.Error
+
+// Handles (ROADMAP.md, "Handles"): each process has a flat table of `(object, rights)` entries, and
+// a handle is an index into it. A process can only touch what it holds a handle to.
+
+// Which pool an object is in.
+enum Kind
+    ProcessObject
+    ThreadObject
+    PortObject
+    RegionObject
+
+// An object: its pool, its slot, and the slot's generation when the reference was made, so a
+// reference outliving its object names nothing rather than whatever took the slot next.
+struct ObjectRef
+    kind: Kind
+    index: u32
+    generation: u32
+
+// What a handle lets its holder do. The first field is the low bit.
+@packed
+struct Rights
+    send: u1                    // send messages to a port
+    receive: u1                 // receive a port's messages; closing it destroys the port
+    map: u1                     // map a region
+    write: u1                   // map a region writable
+    device: u1                  // map a device's registers and bind its interrupt
+    unused: u3
+
+// One entry of a handle table.
+struct Handle
+    object: ObjectRef
+    rights: Rights
+
+// How many handles a process may hold at once.
+const HANDLES: usize = 32
+
+struct HandleTable
+    entries: [HANDLES]Option[Handle]
+
+// Put `handle` in the lowest free entry of `process`'s table and answer its number, or NoMemory
+// when the table is full.
+install(process: *Process, handle: Handle) -> Result[u32, Error]
+    for number in 0..<HANDLES
+        if process.handles.entries[number].is_none()
+            process.handles.entries[number] = Some(handle)
+            return Ok(u32(number))
+    Err(NoMemory)
+
+// The handle numbered `number` in `process`'s table, if there is one and its object is still there.
+lookup(process: *Process, number: u32) -> Option[Handle]
+    if usize(number) >= HANDLES then return None
+    process.handles.entries[number] match
+        Some(handle) -> if live(handle.object) then Some(handle) else None
+        None -> None

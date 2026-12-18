@@ -1,0 +1,122 @@
+module com.vinctus.vos.kernel.mm
+
+import com.vinctus.vos.kernel.error.Error
+import sysl.raw.ptr_cast
+
+// The physical page allocator: every 4 KiB frame of RAM, one bit each, set while the frame is in
+// use.
+//
+// The bitmap lives in RAM itself, in the first frames after the reserved ranges, so its size
+// follows the RAM the device tree reports rather than a constant. A bitmap rather than a free list
+// because it can answer a run of contiguous frames (the object pools), notices a frame freed twice,
+// and never writes into a free frame to keep track of it.
+//
+// There is one core and nothing allocates from an interrupt handler, so the allocator takes no
+// lock.
+
+// The bitmap, as a kernel virtual address once `init_frames` has run.
+private var bitmap: *u64 = null
+
+// The frame number of the first frame covered, how many are covered, how many are free, and the
+// bitmap word a search for one frame starts from.
+private var first_frame: u64 = 0
+private var frame_count: u64 = 0
+private var free_count: u64 = 0
+private var hint: u64 = 0
+
+// Take over `size` bytes of RAM at `base`: everything is free except the `reserved` ranges of
+// physical addresses, which are page-rounded outward, and the frames the bitmap itself is put in.
+init_frames(base: PhysAddr, size: u64, reserved: []const (PhysAddr, u64))
+    first_frame = u64(base) / PAGE_SIZE
+    frame_count = size / PAGE_SIZE
+    val words = (frame_count + 63) / 64
+    val bitmap_pages = (words * 8 + PAGE_SIZE - 1) / PAGE_SIZE
+
+    // The bitmap goes in the first frames after every reserved range.
+    var at = u64(base)
+    for range in reserved
+        val (start, length) = range
+        val end = round_up(u64(start) + length)
+        if end > at then at = end
+    bitmap = ptr_cast(usize(u64(to_virt(PhysAddr(at)))))
+
+    for word in 0..<words
+        bitmap[word] = 0
+    // The bits past the last frame are never free.
+    for frame in frame_count..<words * 64
+        set(frame)
+
+    for range in reserved
+        val (start, length) = range
+        mark_used(u64(start), length)
+    mark_used(at, bitmap_pages * PAGE_SIZE)
+
+    var free: u64 = 0
+    for frame in 0..<frame_count
+        if !is_set(frame) then free += 1
+    free_count = free
+
+private round_up(address: u64) -> u64 = (address + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+
+private mark_used(start: u64, length: u64)
+    var frame = start / PAGE_SIZE
+    val end = round_up(start + length) / PAGE_SIZE
+    while frame < end
+        if frame >= first_frame && frame - first_frame < frame_count then set(frame - first_frame)
+        frame += 1
+
+private is_set(index: u64) -> bool = (bitmap[usize(index / 64)] >> (index % 64)) & 1 == 1
+private set(index: u64) = bitmap[usize(index / 64)] |= u64(1) << (index % 64)
+private clear(index: u64) = bitmap[usize(index / 64)] &= ~(u64(1) << (index % 64))
+
+// One free frame.
+alloc_frame() -> Result[Frame, Error] = alloc_frames(1)
+
+// `count` free frames in a row, the first of which is answered.
+alloc_frames(count: u64) -> Result[Frame, Error] = take(count) match
+    Some(frame) -> Ok(frame)
+    None -> Err(NoMemory)
+
+// Give one frame back.
+free_frame(frame: Frame) = free_frames(frame, 1)
+
+// Give back `count` frames starting at `frame`. A frame that is not in use, or not RAM this
+// allocator covers, is a bug in the caller, and stops the kernel rather than corrupting the bitmap.
+free_frames(frame: Frame, count: u64)
+    val index = u64(frame) - first_frame
+    if u64(frame) < first_frame || index + count > frame_count
+        panic("vos: free_frames: frame outside RAM")
+    for k in index..<index + count
+        if !is_set(k) then panic("vos: free_frames: frame freed twice")
+        clear(k)
+    free_count += count
+    if index / 64 < hint then hint = index / 64
+
+// How many frames the allocator manages, free or not; set once at boot.
+frames_total() -> u64 = frame_count
+
+// How many frames are free right now.
+frames_free() -> u64 = free_count
+
+// First fit, starting at the hint for a single frame and at the beginning for a run.
+private take(count: u64) -> Option[Frame]
+    if count == 0 || count > free_count then return None
+    var index = if count == 1 then hint * 64 else 0
+    var run: u64 = 0
+    while index < frame_count
+        if index % 64 == 0 && run == 0 && bitmap[usize(index / 64)] == ~u64(0)
+            index += 64
+        else if is_set(index)
+            run = 0
+            index += 1
+        else
+            run += 1
+            index += 1
+            if run == count
+                val start = index - count
+                for k in start..<index
+                    set(k)
+                free_count -= count
+                if count == 1 then hint = index / 64
+                return Some(Frame(u36(first_frame + start)))
+    None
