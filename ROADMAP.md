@@ -153,9 +153,9 @@ user space, as on QNX, so existing C programs can be ported. The kernel knows no
 ## Layout
 
 The repository is a sysl workspace; each directory below is a package, created when a milestone
-needs it. Module names carry the reverse-DNS prefix `io.github.vinctustech.vos` and then the
-package, so the kernel's PL011 driver is `kernel/io/github/vinctustech/vos/kernel/pl011/`, module
-`io.github.vinctustech.vos.kernel.pl011`.
+needs it. Module names carry the reverse-DNS prefix `com.vinctus.vos` and then the
+package, so the kernel's PL011 driver is `kernel/com/vinctus/vos/kernel/pl011/`, module
+`com.vinctus.vos.kernel.pl011`.
 
 ```
 kernel/          the microkernel
