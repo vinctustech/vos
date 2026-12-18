@@ -1,0 +1,61 @@
+module com.vinctus.vos.kernel.log
+
+import com.vinctus.vos.kernel.pl011.put_byte
+
+// The kernel's diagnostic lines once the console server owns the UART.
+//
+// The kernel still writes its own lines to the UART, but never into the middle of one of the
+// console's. The console transmits only while it owes a reply (a write it is carrying out, or a
+// read it is echoing), and only whole lines, except the prompt a read shows. So while the console
+// owes a reply the scheduler holds the kernel's lines here, and writes them when it owes none. A
+// line longer than the buffer is written as it overflows rather than lost.
+
+private const SIZE: usize = 2048
+
+private var pending: [SIZE]u8 = [0; SIZE]
+private var used: usize = 0
+private var held: bool = false
+
+// Hold the kernel's lines, or write what is held and stop holding.
+hold(value: bool)
+    held = value
+    if !held then write_out()
+
+text(s: string)
+    for b in s.bytes
+        byte(b)
+
+// `value` in decimal, allocating nothing.
+decimal(value: u64)
+    var digits: [20]u8 = [0; 20]
+    var remaining = value
+    var index: usize = 20
+    loop
+        index -= 1
+        digits[index] = u8('0') + u8(remaining % 10)
+        remaining /= 10
+        if remaining == 0 then break
+    for position in index..<20
+        byte(digits[position])
+
+// `value` as 0x and sixteen hexadecimal digits, allocating nothing.
+hex(value: u64)
+    text("0x")
+    for index in 0..<16
+        val digit = u8((value >> u64(60 - 4 * index)) & 0xf)
+        byte(if digit < 10 then u8('0') + digit else u8('a') + digit - 10)
+
+// End the line, writing it unless lines are held.
+end_line()
+    byte(u8('\n'))
+    if !held then write_out()
+
+private byte(b: u8)
+    if used == SIZE then write_out()
+    pending[used] = b
+    used += 1
+
+private write_out()
+    for index in 0..<used
+        put_byte(pending[index])
+    used = 0

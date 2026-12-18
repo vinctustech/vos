@@ -1,0 +1,368 @@
+module com.vinctus.vos.kernel.task
+
+import com.vinctus.vos.abi.{ACCESS_DENIED, BAD_ADDRESS, BAD_HANDLE, BAD_TOKEN, CLOSED, FOREVER,
+    INVALID_ARGUMENT, MESSAGE_HANDLES, Message, NO_MEMORY, RIGHT_RECEIVE, TIMED_OUT}
+import com.vinctus.vos.kernel.mm
+import com.vinctus.vos.kernel.object
+import com.vinctus.vos.kernel.object.{AwaitingReply, Calling, Empty, Handle, KernelMessage,
+    NO_THREAD, ObjectRef, PortObject, Present, Process, Receiving, RegionObject, Rights, Stale,
+    Thread, Waiting}
+import com.vinctus.vos.kernel.timer
+import sysl.raw.ptr_cast
+import sysl.sync.Ordering
+
+// IPC (ROADMAP.md, "IPC") and the handle calls.
+//
+// A call's message is copied in when it is made, with its handles taken out of the caller's table,
+// so what it carries is fixed then; it waits on the port's queue until a thread receives it. The
+// receiver gets the bytes and the handles, installed in its own table, and a reply token naming
+// the caller's thread and the call's sequence number. A token is answered once, only by the
+// process that received the call: `reply` checks the thread is still waiting for exactly that call
+// from exactly that process, and the thread stops waiting when answered, so a guessed, stale or
+// reused token answers BAD_TOKEN.
+//
+// Handles move: a message's handles leave the sender's table and enter the receiver's, rights and
+// all. A sender that wants to keep one sends a `handle_dup` of it. A port's `receive` handle can
+// move, but cannot be duplicated, and cannot travel through the port it receives for.
+//
+// Closing a port's `receive` handle destroys the port. Every call queued on it, every call received
+// through it and not yet replied to, and every thread waiting on it answers CLOSED, and so does
+// every later call through a handle to it. A process that ends answers CLOSED to every call it had
+// received and not replied to; a calling thread that ends takes its call off the queue, closing the
+// handles the call carried.
+
+// A system call's answer: x0's value, or an error. BLOCKED means the thread waits, and whoever ends
+// the wait writes x0.
+private[task] type Answer = Result[i64, i64]
+private[task] const BLOCKED: i64 = -0x7fff_ffff_ffff_ffff
+
+private const MESSAGE_SIZE: u64 = u64(sizeof(Message))
+
+// The next call's sequence number: 1 up to 2^31 - 1 and round again, so a token is positive.
+private var next_sequence: u32 = 1
+
+// A handle number from a register: anything past 32 bits names no handle.
+private[task] handle_number(raw: u64) -> u32 = if raw > 0xffff_ffff then 0xffff_ffff else u32(raw)
+
+// The handle `raw` names in the running thread's table, which must be to a port and hold the
+// rights `needed` asks for.
+private port_handle(raw: u64, needed: Rights) -> Result[Handle, i64]
+    object.entry(current_process(), handle_number(raw)) match
+        Empty -> Err(BAD_HANDLE)
+        Stale(handle) -> Err(if handle.object.kind == PortObject then CLOSED else BAD_HANDLE)
+        Present(handle) ->
+            if handle.object.kind != PortObject then return Err(BAD_HANDLE)
+            if !holds(handle.rights, needed) then return Err(ACCESS_DENIED)
+            Ok(handle)
+
+private[task] holds(rights: Rights, needed: Rights) -> bool = rights.bits & needed.bits == needed.bits
+
+private[task] same(left: ObjectRef, right: ObjectRef) -> bool =
+    left.kind == right.kind && left.index == right.index && left.generation == right.generation
+
+private val SEND: Rights = Rights(1, 0, 0, 0, 0, 0)
+private val RECEIVE: Rights = Rights(0, 1, 0, 0, 0, 0)
+
+// port_create() -> handle
+private[task] port_create() -> Answer
+    val port = object.create_port() match
+        Ok(port) -> port
+        Err(_) -> return Err(NO_MEMORY)
+    object.install(current_process(), Handle(port, Rights(1, 1, 0, 0, 0, 0))) match
+        Ok(number) -> Ok(i64(number))
+        Err(_) ->
+            object.destroy_port(port)
+            Err(NO_MEMORY)
+
+// call(port, message) -> 0
+private[task] call(raw_port: u64, address: u64) -> Answer
+    val handle = port_handle(raw_port, SEND)?
+    val process = current_process()
+    val thread = current_thread()
+    var message: Message
+    if !mm.copy_from_user(&process.space, address, ptr_cast(&message), MESSAGE_SIZE)
+        return Err(BAD_ADDRESS)
+    if !mm.user_range(&process.space, address, MESSAGE_SIZE, true) then return Err(BAD_ADDRESS)
+    take_handles(process, &message, handle.object, &thread.message)?
+    thread.message.data = message.data
+    thread.port = handle.object
+    thread.message_address = address
+    thread.state = Calling
+    val port = object.port_at(handle.object)
+    object.enqueue(&port.callers, current)
+    deliver_calls(handle.object)
+    Ok(BLOCKED)
+
+// receive(port, message) -> token, or 0 for notification bits
+private[task] receive(raw_port: u64, address: u64) -> Answer
+    val handle = port_handle(raw_port, RECEIVE)?
+    val process = current_process()
+    val thread = current_thread()
+    if !mm.user_range(&process.space, address, MESSAGE_SIZE, true) then return Err(BAD_ADDRESS)
+    thread.message_address = address
+    val port = object.port_at(handle.object)
+    if port.bits != 0
+        val _ = write_notification(thread, port.bits)
+        port.bits = 0
+        return Ok(0)
+    loop
+        val caller = port.callers.head
+        if caller == NO_THREAD then break
+        deliver(caller, current) match
+            Delivered(token) -> return Ok(token)
+            ReceiverFault -> return Err(BAD_ADDRESS)
+            NoRoom -> refuse(caller, NO_MEMORY)
+    thread.state = Receiving
+    thread.port = handle.object
+    object.enqueue(&port.receivers, current)
+    Ok(BLOCKED)
+
+// reply(token, message) -> 0
+private[task] reply(token: u64, address: u64) -> Answer
+    val process_index = current_thread().process
+    val process = current_process()
+    val index = u32(token & 0xffff_ffff)
+    val sequence = token >> 32
+    if !object.thread_in_use(index) then return Err(BAD_TOKEN)
+    val caller = object.thread_at(index)
+    val owed = (caller.state == AwaitingReply && caller.server == process_index
+        && u64(caller.sequence) == sequence)
+    if !owed then return Err(BAD_TOKEN)
+    var message: Message
+    if !mm.copy_from_user(&process.space, address, ptr_cast(&message), MESSAGE_SIZE)
+        return Err(BAD_ADDRESS)
+    check_handles(process, &message, object.NO_OBJECT)?
+    val caller_process = object.process_at(caller.process)
+    if object.free_entries(caller_process) < message.handle_count then return Err(NO_MEMORY)
+    process.owed -= 1
+    if !mm.user_range(&caller_process.space, caller.message_address, MESSAGE_SIZE, true)
+        finish(index, BAD_ADDRESS)
+        return Ok(0)
+    for slot in 0..<usize(message.handle_count)
+        val moved = object.remove(process, message.handles[slot]).unwrap()
+        message.handles[slot] = object.install(caller_process, moved).unwrap()
+    val _ = mm.copy_to_user(&caller_process.space, caller.message_address, ptr_cast(&message),
+        MESSAGE_SIZE)
+    finish(index, 0)
+    Ok(0)
+
+// notify(port, bits) -> 0
+private[task] notify(raw_port: u64, bits: u64) -> Answer
+    val handle = port_handle(raw_port, SEND)?
+    if bits == 0 || bits >> 63 != 0 then return Err(INVALID_ARGUMENT)
+    post_bits(handle.object, bits)
+    Ok(0)
+
+// wait(port, ticks) -> bits
+private[task] wait(raw_port: u64, ticks: u64) -> Answer
+    val handle = port_handle(raw_port, RECEIVE)?
+    val port = object.port_at(handle.object)
+    if port.bits != 0
+        val bits = port.bits
+        port.bits = 0
+        return Ok(i64(bits))
+    if ticks == 0 then return Err(TIMED_OUT)
+    val thread = current_thread()
+    val now = timer.ticks.load(Ordering.Relaxed)
+    thread.deadline = if ticks == FOREVER || ticks > FOREVER - now then FOREVER else now + ticks
+    thread.state = Waiting
+    thread.port = handle.object
+    object.enqueue(&port.receivers, current)
+    Ok(BLOCKED)
+
+// handle_close(handle) -> 0
+private[task] handle_close(raw: u64) -> Answer
+    val process = current_process()
+    val number = handle_number(raw)
+    val known = object.entry(process, number) match
+        Empty -> false
+        _ -> true
+    if !known then return Err(BAD_HANDLE)
+    close_handle(process, number)
+    Ok(0)
+
+// handle_dup(handle, rights) -> handle
+private[task] handle_dup(raw: u64, bits: u64) -> Answer
+    val process = current_process()
+    val handle = object.entry(process, handle_number(raw)) match
+        Present(handle) -> handle
+        Stale(_) -> return Err(CLOSED)
+        Empty -> return Err(BAD_HANDLE)
+    if bits > 0x1f then return Err(INVALID_ARGUMENT)
+    val rights = object.rights_of(u32(bits))
+    if u32(bits) & RIGHT_RECEIVE != 0 || !holds(handle.rights, rights) then return Err(ACCESS_DENIED)
+    val number = object.install(process, Handle(handle.object, rights)) match
+        Ok(number) -> number
+        Err(_) -> return Err(NO_MEMORY)
+    if handle.object.kind == RegionObject then object.region_at(handle.object).references += 1
+    Ok(i64(number))
+
+// Close entry `number` of `process`'s table, if it holds a handle.
+private[task] close_handle(process: *Process, number: u32)
+    object.remove(process, number) match
+        Some(handle) -> drop_handle(handle)
+        None -> ()
+
+// Let go of a handle that is in no table any more: a port goes with its `receive` handle, a region
+// with its last handle.
+private[task] drop_handle(handle: Handle)
+    if !object.live(handle.object) then return
+    if handle.object.kind == PortObject
+        if handle.rights.receive == 1 then destroy_port(handle.object)
+    else if handle.object.kind == RegionObject
+        val region = object.region_at(handle.object)
+        region.references -= 1
+        if region.references == 0
+            unbind_device(handle.object)
+            object.destroy_region(handle.object)
+
+// Close every handle a message carries.
+private[task] drop_message_handles(message: *KernelMessage)
+    for slot in 0..<usize(message.handle_count)
+        drop_handle(message.handles[slot])
+    message.handle_count = 0
+
+// Destroy a port, answering CLOSED to every call queued on it or received through it and not yet
+// replied to, and to every thread waiting on it.
+private destroy_port(port_ref: ObjectRef)
+    val port = object.port_at(port_ref)
+    loop
+        val caller = port.callers.head
+        if caller == NO_THREAD then break
+        refuse(caller, CLOSED)
+    loop
+        val receiver = port.receivers.head
+        if receiver == NO_THREAD then break
+        finish(receiver, CLOSED)
+    for index in 0..<object.thread_capacity()
+        if !object.thread_in_use(index) then continue
+        val thread = object.thread_at(index)
+        if thread.state == AwaitingReply && same(thread.port, port_ref)
+            object.process_at(thread.server).owed -= 1
+            finish(index, CLOSED)
+    object.destroy_port(port_ref)
+
+// Answer CLOSED to every call process `process_index` received and has not replied to.
+private[task] fail_owed_calls(process_index: u32)
+    for index in 0..<object.thread_capacity()
+        if !object.thread_in_use(index) then continue
+        val thread = object.thread_at(index)
+        if thread.state == AwaitingReply && thread.server == process_index
+            object.process_at(process_index).owed -= 1
+            finish(index, CLOSED)
+
+// Withdraw a queued call: its handles go back to the caller's table, or are closed where there is
+// no room, and the call answers `error`.
+private refuse(caller: u32, error: i64)
+    val thread = object.thread_at(caller)
+    val process = object.process_at(thread.process)
+    for slot in 0..<usize(thread.message.handle_count)
+        val handle = thread.message.handles[slot]
+        if object.install(process, handle).is_err() then drop_handle(handle)
+    thread.message.handle_count = 0
+    finish(caller, error)
+
+// Check a message's handle numbers: at most MESSAGE_HANDLES, each a handle of `process`, none
+// twice, and not the `receive` handle of `through`, the port the message goes by.
+private check_handles(process: *Process, message: *Message, through: ObjectRef) -> Result[unit, i64]
+    if usize(message.handle_count) > MESSAGE_HANDLES then return Err(INVALID_ARGUMENT)
+    for slot in 0..<usize(message.handle_count)
+        val number = message.handles[slot]
+        val handle = object.entry(process, number) match
+            Present(handle) -> handle
+            Stale(handle) -> handle
+            Empty -> return Err(BAD_HANDLE)
+        if handle.rights.receive == 1 && same(handle.object, through) then return Err(INVALID_ARGUMENT)
+        for earlier in 0..<slot
+            if message.handles[earlier] == number then return Err(INVALID_ARGUMENT)
+    Ok(())
+
+// Check a call's handles and take them out of the caller's table into `into`.
+private take_handles(process: *Process, message: *Message, through: ObjectRef,
+        into: *KernelMessage) -> Result[unit, i64]
+    check_handles(process, message, through)?
+    into.handle_count = message.handle_count
+    for slot in 0..<usize(message.handle_count)
+        into.handles[slot] = object.remove(process, message.handles[slot]).unwrap()
+    Ok(())
+
+// What handing a queued call to a receiver came to.
+private enum Delivery
+    Delivered(token: i64)       // the receiver has it; its answer is the token
+    ReceiverFault               // the receiver's message buffer is not writable
+    NoRoom                      // the receiver's table cannot take the call's handles
+
+// Hand the call queued by thread `caller` to thread `receiver`: write the message where the
+// receiver asked, install its handles, and leave the caller waiting for the reply.
+private deliver(caller: u32, receiver: u32) -> Delivery
+    val calling = object.thread_at(caller)
+    val receiving = object.thread_at(receiver)
+    val server = object.process_at(receiving.process)
+    val count = calling.message.handle_count
+    if object.free_entries(server) < count then return NoRoom
+    if !mm.user_range(&server.space, receiving.message_address, MESSAGE_SIZE, true)
+        return ReceiverFault
+    var message = Message(calling.message.data, count, [0; MESSAGE_HANDLES])
+    for slot in 0..<usize(count)
+        message.handles[slot] = object.install(server, calling.message.handles[slot]).unwrap()
+    calling.message.handle_count = 0
+    val _ = mm.copy_to_user(&server.space, receiving.message_address, ptr_cast(&message),
+        MESSAGE_SIZE)
+    object.unlink(caller)
+    calling.state = AwaitingReply
+    calling.server = receiving.process
+    calling.sequence = take_sequence()
+    server.owed += 1
+    Delivered(i64(u64(calling.sequence) << 32 | u64(caller)))
+
+private take_sequence() -> u32
+    val sequence = next_sequence
+    next_sequence = if next_sequence == 0x7fff_ffff then 1 else next_sequence + 1
+    sequence
+
+// Hand queued calls to threads blocked in `receive` on the port while there are both.
+private deliver_calls(port_ref: ObjectRef)
+    val port = object.port_at(port_ref)
+    loop
+        val caller = port.callers.head
+        val receiver = first_receiving(port.receivers.head)
+        if caller == NO_THREAD || receiver == NO_THREAD then return
+        deliver(caller, receiver) match
+            Delivered(token) -> finish(receiver, token)
+            ReceiverFault -> finish(receiver, BAD_ADDRESS)
+            NoRoom -> refuse(caller, NO_MEMORY)
+
+// The first thread from `index` on along a port's receivers that is in `receive`, not `wait`.
+private first_receiving(index: u32) -> u32
+    var at = index
+    while at != NO_THREAD && object.thread_at(at).state != Receiving
+        at = object.thread_at(at).next
+    at
+
+// OR `bits` into a port and give them to the first thread waiting on it: as `wait`'s answer, or as
+// a notification `receive` writes.
+private[task] post_bits(port_ref: ObjectRef, bits: u64)
+    val port = object.port_at(port_ref)
+    port.bits |= bits
+    loop
+        val waiter = port.receivers.head
+        if waiter == NO_THREAD then return
+        val thread = object.thread_at(waiter)
+        if thread.state == Waiting
+            finish(waiter, i64(port.bits))
+            port.bits = 0
+            return
+        if write_notification(thread, port.bits)
+            finish(waiter, 0)
+            port.bits = 0
+            return
+        finish(waiter, BAD_ADDRESS)
+
+// Write notification bits to the message a thread in `receive` gave: the bits in its first eight
+// bytes, little-endian, and no handles.
+private write_notification(thread: *Thread, bits: u64) -> bool
+    var message = Message([0; 64], 0, [0; MESSAGE_HANDLES])
+    for index in 0..<8
+        message.data[index] = u8((bits >> u64(8 * index)) & 0xff)
+    val space = &object.process_at(thread.process).space
+    mm.copy_to_user(space, thread.message_address, ptr_cast(&message), MESSAGE_SIZE)

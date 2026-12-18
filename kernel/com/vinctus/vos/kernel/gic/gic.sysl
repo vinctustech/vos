@@ -24,7 +24,8 @@ private struct Distributor
     reserved0: [31]u32                  // 0x004 .. 0x07f
     igroupr: [32]volatile u32           // 0x080 group, a bit per interrupt
     isenabler: [32]volatile u32         // 0x100 set-enable, a bit per interrupt
-    reserved1: [160]u32                 // 0x180 .. 0x3ff
+    icenabler: [32]volatile u32         // 0x180 clear-enable, a bit per interrupt
+    reserved1: [128]u32                 // 0x200 .. 0x3ff
     ipriorityr: [256]volatile u32       // 0x400 priority, a byte per interrupt
     reserved2: [256]u32                 // 0x800 .. 0xbff
     icfgr: [64]volatile u32             // 0xc00 trigger, two bits per interrupt
@@ -33,12 +34,14 @@ private struct Distributor
 
 @assert(offsetof(Distributor, igroupr) == 0x080, "GICD_IGROUPR is at 0x080")
 @assert(offsetof(Distributor, isenabler) == 0x100, "GICD_ISENABLER is at 0x100")
+@assert(offsetof(Distributor, icenabler) == 0x180, "GICD_ICENABLER is at 0x180")
 @assert(offsetof(Distributor, ipriorityr) == 0x400, "GICD_IPRIORITYR is at 0x400")
 @assert(offsetof(Distributor, icfgr) == 0xc00, "GICD_ICFGR is at 0xc00")
 @assert(offsetof(Distributor, irouter) == 0x6000, "GICD_IROUTER is at 0x6000")
 
 private const CTLR_ENABLE_GRP1: u32 = 1 << 1
 private const CTLR_ARE: u32 = 1 << 4         // affinity routing, which GICv3 private interrupts use
+private const CTLR_RWP: u32 = 1 << 31        // a write to GICD_CTLR or GICD_ICENABLER is in progress
 
 // A redistributor is two 64 KiB frames. The first holds its identity and power state.
 private struct RedistributorControl
@@ -135,6 +138,35 @@ enable(id: u32)
     gicr.ipriorityr[word] = (gicr.ipriorityr[word] & ~(u32(0xff) << shift)) | (PRIORITY << shift)
     gicr.igroupr0 = gicr.igroupr0 | (u32(1) << id)
     gicr.isenabler0 = u32(1) << id
+
+// The shared peripheral interrupts the distributor's banks cover here: 32 up to this.
+const SPI_LIMIT: u32 = 128
+
+// Enable shared interrupt `id` (32 up to SPI_LIMIT), level-triggered, in group 1, routed to this
+// core. Its device keeps its own configuration; QEMU's are level-triggered.
+enable_shared(id: u32)
+    val gicd = distributor()
+    val word = usize(id / 4)
+    val shift = (id % 4) * 8
+    gicd.ipriorityr[word] = (gicd.ipriorityr[word] & ~(u32(0xff) << shift)) | (PRIORITY << shift)
+    val bank = usize(id / 32)
+    val bit = u32(1) << (id % 32)
+    gicd.igroupr[bank] = gicd.igroupr[bank] | bit
+    val field = usize(id / 16)
+    gicd.icfgr[field] = gicd.icfgr[field] & ~(u32(3) << ((id % 16) * 2))
+    gicd.irouter[usize(id)] = mpidr_affinity_route()
+    gicd.isenabler[bank] = bit
+
+// Stop shared interrupt `id` being delivered, and wait until the distributor has.
+disable_shared(id: u32)
+    val gicd = distributor()
+    gicd.icenabler[usize(id / 32)] = u32(1) << (id % 32)
+    while (gicd.ctlr & CTLR_RWP) != 0 do ()
+
+// GICD_IROUTER's form of this core's affinity: Aff3 at [39:32], Aff2.Aff1.Aff0 at [23:0].
+private mpidr_affinity_route() -> u64
+    val mpidr = read_sysreg("mpidr_el1")
+    ((mpidr & 0xff_0000_0000) | (mpidr & 0xff_ffff))
 
 // Take the highest-priority pending interrupt, answering its ID. Its source then waits for
 // `complete` before it can be delivered again.

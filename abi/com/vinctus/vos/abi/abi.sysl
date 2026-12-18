@@ -10,10 +10,116 @@ module com.vinctus.vos.abi
 // the kernel reports `status`.
 const THREAD_EXIT: u64 = 1
 
-// debug_write(address, length) -> length: write `length` bytes from `address` to the console.
-// TEMPORARY: removed once milestone 3's console server exists, when a program prints by IPC.
-const DEBUG_WRITE: u64 = 0xff00
+// yield() -> 0: give the processor to the next ready thread, if there is one.
+const YIELD: u64 = 2
+
+// port_create() -> handle: a new port, and a handle to it holding `send` and `receive`.
+const PORT_CREATE: u64 = 3
+
+// call(port, message) -> 0: send `*message` (a `Message`) to the port and wait for the reply, which
+// is written over `*message`. Needs `send`. The message's handles leave the caller's table.
+const CALL: u64 = 4
+
+// receive(port, message) -> token: wait for a call or a notification on the port. A call is
+// written to `*message`, its handles installed in the receiver's table, and answered with a reply
+// token, which is positive. Notification bits are answered with 0 and written to the message's
+// first eight bytes, with no handles. Needs `receive`.
+const RECEIVE: u64 = 5
+
+// reply(token, message) -> 0: answer the call `token` names with `*message`. A token answers once,
+// and only in the process that received its call.
+const REPLY: u64 = 6
+
+// notify(port, bits) -> 0: OR `bits` into the port, waking a thread waiting on it. Never blocks.
+// Needs `send`. `bits` is nonzero and leaves bit 63 clear, so it reads as a positive answer.
+const NOTIFY: u64 = 7
+
+// wait(port, ticks) -> bits: wait at most `ticks` timer ticks (10 ms each) for notification bits
+// on the port, answer them and clear them. 0 ticks only looks; FOREVER waits without a limit.
+// Needs `receive`.
+const WAIT: u64 = 8
+
+// handle_close(handle) -> 0: empty the entry. Closing a port's `receive` handle destroys the port.
+const HANDLE_CLOSE: u64 = 9
+
+// handle_dup(handle, rights) -> handle: a second handle to the same object holding `rights`, which
+// must be rights the first holds, and never `receive`.
+const HANDLE_DUP: u64 = 10
+
+// map(handle, address) -> 0: map a device's registers at `address` (page aligned, from MAP_BASE up
+// to the stack's guard page) as Device memory, never executable; writable with `write`. Needs `map`.
+const MAP: u64 = 11
+
+// irq_bind(device, port, bits) -> 0: route the device's interrupt to `notify(port, bits)`. Each
+// interrupt masks the device's line until `irq_ack`. Needs `device` and, on the port, `send`.
+const IRQ_BIND: u64 = 12
+
+// irq_ack(device) -> 0: unmask the device's line once the driver has dealt with the interrupt.
+const IRQ_ACK: u64 = 13
 
 // The errors x0 can answer.
 const NO_SUCH_CALL: i64 = -1        // x8 names no call
 const BAD_ADDRESS: i64 = -2         // an argument names memory the caller may not use that way
+const BAD_HANDLE: i64 = -3          // no handle by that number, or not one of the kind the call needs
+const ACCESS_DENIED: i64 = -4       // the handle lacks a right the call needs
+const NO_MEMORY: i64 = -5           // no frame, pool slot or handle entry, or the quota is spent
+const CLOSED: i64 = -6              // the port is gone, or its server died before replying
+const TIMED_OUT: i64 = -7           // `wait` ran out of ticks
+const BAD_TOKEN: i64 = -8           // the token names no call this process owes a reply to
+const INVALID_ARGUMENT: i64 = -9    // a count, bit mask, alignment or address range out of bounds
+const BUSY: i64 = -10               // the device's interrupt is bound already
+
+// `wait` with no limit.
+const FOREVER: u64 = 0xffff_ffff_ffff_ffff
+
+// A handle's rights, as bits.
+const RIGHT_SEND: u32 = 1           // send messages and notifications to a port
+const RIGHT_RECEIVE: u32 = 2        // receive a port's messages; closing it destroys the port
+const RIGHT_MAP: u32 = 4            // map a region or a device's registers
+const RIGHT_WRITE: u32 = 8          // map it writable
+const RIGHT_DEVICE: u32 = 16        // bind a device's interrupt
+
+// What `call`, `receive` and `reply` carry: 64 bytes, and up to four handles, which move from the
+// sender's table to the receiver's. `handle_count` says how many of `handles` are meant.
+const MESSAGE_BYTES: usize = 64
+const MESSAGE_HANDLES: usize = 4
+
+struct Message
+    data: [MESSAGE_BYTES]u8
+    handle_count: u32
+    handles: [MESSAGE_HANDLES]u32
+
+@assert(sizeof(Message) == 84, "a message is 64 bytes, a count and four handle numbers")
+
+// Where `map` may put something: from 1 GiB, above every program's segments, to the stack's guard.
+const MAP_BASE: u64 = 0x4000_0000
+
+// The handles a program starts with. Until there is a name service the kernel starts `console`
+// first and gives every other program a `send` handle to its port as handle 0. The console server
+// itself starts with its port's `receive` handle as 0 and the PL011's device handle as 1.
+const CONSOLE_HANDLE: u32 = 0
+const CONSOLE_PORT_HANDLE: u32 = 0
+const CONSOLE_UART_HANDLE: u32 = 1
+
+// The console's protocol: a call's 64 bytes are a `ConsoleMessage`, and so are its reply's.
+//
+//   CONSOLE_WRITE   request: `length` bytes (at most CONSOLE_BYTES) to print
+//                   reply:   `code` 0 and `length`, every byte taken
+//   CONSOLE_READ    request: no bytes
+//                   reply:   `code` 0 and one typed line in `bytes`, without its end; a line is at
+//                            most CONSOLE_BYTES long, and the console ignores keys past that
+//
+// An unknown operation, or a length out of bounds, is answered with `code` INVALID_ARGUMENT.
+const CONSOLE_WRITE: i32 = 1
+const CONSOLE_READ: i32 = 2
+const CONSOLE_BYTES: usize = 56
+
+struct ConsoleMessage
+    code: i32                   // a request's operation; a reply's status: 0 or an error
+    length: u32
+    bytes: [CONSOLE_BYTES]u8
+
+@assert(sizeof(ConsoleMessage) == MESSAGE_BYTES, "a console message fills a message's bytes")
+
+// The notification bit the console binds the PL011's interrupt to.
+const CONSOLE_UART_BIT: u64 = 1

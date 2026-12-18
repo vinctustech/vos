@@ -1,0 +1,37 @@
+module com.vinctus.vos.kernel.task
+
+import com.vinctus.vos.abi.{CALL, HANDLE_CLOSE, HANDLE_DUP, IRQ_ACK, IRQ_BIND, MAP, NOTIFY,
+    NO_SUCH_CALL, PORT_CREATE, RECEIVE, REPLY, THREAD_EXIT, WAIT, YIELD}
+
+// A system call from the running thread (ROADMAP.md, "System calls"): the number in x8, the
+// arguments from x0, the answer to x0, all in the thread's saved registers. A call that blocks
+// leaves x0 to whoever ends the wait.
+system_call()
+    val registers = &current_thread().registers.registers
+    val number = registers[8]
+    val first = registers[0]
+    val second = registers[1]
+    val third = registers[2]
+    if number == THREAD_EXIT
+        exit_current(first)
+        return
+    val answer: Answer =
+        if number == YIELD
+            want_switch()
+            Ok(0)
+        else if number == PORT_CREATE then port_create()
+        else if number == CALL then call(first, second)
+        else if number == RECEIVE then receive(first, second)
+        else if number == REPLY then reply(first, second)
+        else if number == NOTIFY then notify(first, second)
+        else if number == WAIT then wait(first, second)
+        else if number == HANDLE_CLOSE then handle_close(first)
+        else if number == HANDLE_DUP then handle_dup(first, second)
+        else if number == MAP then map(first, second)
+        else if number == IRQ_BIND then irq_bind(first, second, third)
+        else if number == IRQ_ACK then irq_ack(first)
+        else Err(NO_SUCH_CALL)
+    val value = answer match
+        Ok(value) -> value
+        Err(error) -> error
+    if value != BLOCKED then registers[0] = u64.wrap(value)

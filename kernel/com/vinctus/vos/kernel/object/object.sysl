@@ -8,8 +8,11 @@ import com.vinctus.vos.kernel.mm
 //
 //   Process   an address space, a quota and a handle table
 //   Thread    a register context running in a process
-//   Port      a message endpoint; milestone 3 gives it its messages
-//   Region    a run of physical pages that can be mapped; milestone 3 gives it its pages
+//   Port      a message endpoint: the calls queued on it, the threads waiting on it, its bits
+//   Region    a run of physical pages that can be mapped: so far only a device's registers
+//
+// This module holds the objects and their pools. What happens when one goes (a port's waiters
+// woken, a process's handles closed) is the scheduler's, in com.vinctus.vos.kernel.task.
 
 // A process. Its address space's ASID is its pool index plus one, which no other live process
 // has, so the pool holds at most MAX_PROCESSES: the 8-bit ASIDs there are besides the kernel's.
@@ -19,33 +22,68 @@ struct Process
     quota: mm.Quota
     handles: HandleTable
     threads: u32                // live threads
+    owed: u32                   // calls received and not yet replied to
 
 const MAX_PROCESSES: u32 = 255
 
-// Where a thread is in its life.
+// Where a thread is in its life. Every state but Running and Ready is blocked in a system call,
+// which the kernel finishes by writing the thread's answer into its saved x0.
 enum ThreadState
-    Ready                       // made, not yet run
-    Running                     // in user mode, or in the kernel on its behalf
-    Exited                      // ended itself with `thread_exit`; `status` is what it gave
-    Killed                      // ended by the kernel, for a fault
+    Ready                       // on the run queue
+    Running                     // on the processor
+    Calling                     // in `call`, queued on `port` until a server receives it
+    AwaitingReply               // in `call`, received by process `server`, until it replies
+    Receiving                   // in `receive` on `port`
+    Waiting                     // in `wait` on `port`, until `deadline`
+    Ended                       // exited or killed; its slot is about to be free
 
-// A thread: its registers at EL0, saved while it is not running.
+// No thread: the end of a queue, or the processor running none.
+const NO_THREAD: u32 = 0xffff_ffff
+
+// A list of threads, linked through their `next` and `previous`, first in first out.
+struct ThreadQueue
+    head: u32 = NO_THREAD
+    tail: u32 = NO_THREAD
+
+    empty(self) -> bool = self.head == NO_THREAD
+
+// A message in the kernel's hands: its bytes, and the handles it moves, already out of the
+// sender's table.
+struct KernelMessage
+    data: [64]u8
+    handle_count: u32
+    handles: [4]Handle
+
+// A thread: its registers at EL0, saved while it is not running, and what it waits for.
 struct Thread
     id: u64
     process: u32                // its process's pool index
     registers: cpu.Frame
     state: ThreadState
-    status: u64
+    next: u32 = NO_THREAD
+    previous: u32 = NO_THREAD
+    queue: *ThreadQueue = null  // the queue it is on, if any
+    port: ObjectRef = NO_OBJECT // the port it calls, receives or waits on
+    message_address: u64 = 0    // the `Message` it calls or receives with, in its own space
+    message: KernelMessage = EMPTY_MESSAGE  // a call on its way to a server
+    server: u32 = 0             // AwaitingReply: the pool index of the process that owes it
+    sequence: u32 = 0           // AwaitingReply: the call's number, part of its reply token
+    deadline: u64 = 0           // Waiting: the tick it gives up at
 
-// A message endpoint. Until milestone 3 it holds only the bits `notify` ORs in.
+// The calls queued on a port, the threads waiting on it, and the bits `notify` has ORed in.
 struct Port
     bits: u64
+    callers: ThreadQueue
+    receivers: ThreadQueue
 
-// A run of physical pages, and how many handles hold it.
+// A run of physical pages, and how many handles hold it. A device's registers are a region whose
+// pages are the device's, never RAM, with the interrupt it raises (0: none).
 struct Region
     base: mm.PhysAddr
     pages: u64
     references: u32
+    device: bool
+    interrupt: u32
 
 private var processes: Pool[Process] = Pool(null, null, null, 0, 0, 0)
 private var threads: Pool[Thread] = Pool(null, null, null, 0, 0, 0)
@@ -54,6 +92,10 @@ private var regions: Pool[Region] = Pool(null, null, null, 0, 0, 0)
 
 private var next_process_id: u64 = 1
 private var next_thread_id: u64 = 1
+
+val NO_OBJECT: ObjectRef = ObjectRef(PortObject, 0, 0)
+val NO_HANDLE: Handle = Handle(NO_OBJECT, Rights(0, 0, 0, 0, 0, 0))
+val EMPTY_MESSAGE: KernelMessage = KernelMessage([0; 64], 0, [NO_HANDLE; 4])
 
 // Size every pool from the RAM the page allocator manages: a process per 4 MiB, at most
 // MAX_PROCESSES, and four threads, ports and regions per process.
@@ -74,7 +116,7 @@ live_objects() -> u32 = processes.live + threads.live + ports.live + regions.liv
 create_process(quota: u64) -> Result[u32, Error]
     val empty = mm.Space(mm.PhysAddr(0), 0, 0)
     val index = processes.take(
-        Process(next_process_id, empty, mm.Quota(quota, 0), HandleTable([None; HANDLES]), 0))?
+        Process(next_process_id, empty, mm.Quota(quota, 0), HandleTable([None; HANDLES]), 0, 0))?
     val process = processes.at(index)
     process.space = mm.new_space(u64(index) + 1, &process.quota) match
         Ok(space) -> space
@@ -85,14 +127,16 @@ create_process(quota: u64) -> Result[u32, Error]
     Ok(index)
 
 process_at(index: u32) -> *Process = processes.at(index)
+process_capacity() -> u32 = processes.capacity
+process_in_use(index: u32) -> bool = processes.in_use(index)
 
-// Reclaim a process whose threads have all ended: close its handles, give its address space back,
-// and free its slot. Its quota is back to zero once its frames are.
+// Free a process's slot once its threads have ended and its handles are closed: give its address
+// space back. Its quota is back to zero once its frames are.
 destroy_process(index: u32)
     val process = processes.at(index)
     if process.threads != 0 then panic("vos: a process destroyed with live threads")
     for number in 0..<HANDLES
-        close(process, u32(number))
+        if process.handles.entries[number].is_some() then panic("vos: a process destroyed with handles")
     mm.free_space(&process.space, &process.quota)
     if process.quota.used != 0 then panic("vos: a destroyed process still holds frames")
     processes.release(index)
@@ -101,73 +145,84 @@ destroy_process(index: u32)
 // register zero, at EL0 with every exception unmasked (SPSR_EL1 = 0 is EL0t, DAIF clear).
 create_thread(process: u32, entry: u64, stack: u64) -> Result[u32, Error]
     val registers = cpu.Frame([0; 31], entry, 0, stack)
-    val index = threads.take(Thread(next_thread_id, process, registers, Ready, 0))?
+    val index = threads.take(Thread(next_thread_id, process, registers, Ready))?
     next_thread_id += 1
     processes.at(process).threads += 1
     Ok(index)
 
 thread_at(index: u32) -> *Thread = threads.at(index)
+thread_capacity() -> u32 = threads.capacity
+thread_in_use(index: u32) -> bool = threads.in_use(index)
 
-// Reclaim a thread that has ended.
+// Free a thread's slot once it has ended and is on no queue.
 destroy_thread(index: u32)
     val thread = threads.at(index)
-    if thread.state != Exited && thread.state != Killed then panic("vos: a live thread destroyed")
+    if thread.state != Ended || thread.queue != null then panic("vos: a live thread destroyed")
     processes.at(thread.process).threads -= 1
     threads.release(index)
 
-// A port, with a handle to it in `process`'s table holding `rights`.
-create_port(process: *Process, rights: Rights) -> Result[u32, Error]
-    val index = ports.take(Port(0))?
-    val object = ObjectRef(PortObject, index, ports.generation(index))
-    install(process, Handle(object, rights)) match
-        Ok(number) -> Ok(number)
-        Err(error) ->
-            ports.release(index)
-            Err(error)
+// Put thread `index` at the back of `queue`.
+enqueue(queue: *ThreadQueue, index: u32)
+    val thread = threads.at(index)
+    if thread.queue != null then panic("vos: a thread queued twice")
+    thread.queue = queue
+    thread.next = NO_THREAD
+    thread.previous = queue.tail
+    if queue.tail == NO_THREAD then queue.head = index else threads.at(queue.tail).next = index
+    queue.tail = index
 
-// A region of `pages` zeroed contiguous frames, with a handle to it in `process`'s table holding
-// `rights`. The frames are the kernel's, not charged to the process, until mapping charges for
-// them.
-create_region(process: *Process, pages: u64, rights: Rights) -> Result[u32, Error]
-    val first = mm.alloc_frames(pages)?
-    val index = regions.take(Region(mm.frame_address(first), pages, 1)) match
-        Ok(index) -> index
-        Err(error) ->
-            mm.free_frames(first, pages)
-            return Err(error)
-    val object = ObjectRef(RegionObject, index, regions.generation(index))
-    install(process, Handle(object, rights)) match
-        Ok(number) -> Ok(number)
-        Err(error) ->
-            release_region(index)
-            Err(error)
+// Take the thread at the front of `queue`, or NO_THREAD when it is empty.
+dequeue(queue: *ThreadQueue) -> u32
+    val index = queue.head
+    if index != NO_THREAD then unlink(index)
+    index
 
-// Whether `object` still names the object it was made for.
-live(object: ObjectRef) -> bool = object.kind match
-    ProcessObject -> processes.generation(object.index) == object.generation
-    ThreadObject -> threads.generation(object.index) == object.generation
-    PortObject -> ports.generation(object.index) == object.generation
-    RegionObject -> regions.generation(object.index) == object.generation
+// Take thread `index` off whatever queue it is on.
+unlink(index: u32)
+    val thread = threads.at(index)
+    val queue = thread.queue
+    if queue == null then return
+    if thread.previous == NO_THREAD then queue.head = thread.next
+    else threads.at(thread.previous).next = thread.next
+    if thread.next == NO_THREAD then queue.tail = thread.previous
+    else threads.at(thread.next).previous = thread.previous
+    thread.queue = null
+    thread.next = NO_THREAD
+    thread.previous = NO_THREAD
 
-// Close handle `number` of `process`; nothing happens if the entry is empty. Closing a port's
-// receive right destroys the port, which revokes every other holder's handle to it; a region goes
-// when its last handle does. A handle to a process or a thread holds nothing up.
-close(process: *Process, number: u32)
-    val handle = process.handles.entries[number] match
-        Some(handle) -> handle
-        None -> return
-    process.handles.entries[number] = None
-    if !live(handle.object) then return
-    handle.object.kind match
-        PortObject -> if handle.rights.receive == 1 then ports.release(handle.object.index)
-        RegionObject ->
-            val region = regions.at(handle.object.index)
-            region.references -= 1
-            if region.references == 0 then release_region(handle.object.index)
-        ProcessObject -> ()
-        ThreadObject -> ()
+// A port, and a reference to it.
+create_port() -> Result[ObjectRef, Error]
+    val index = ports.take(Port(0, ThreadQueue(), ThreadQueue()))?
+    Ok(ObjectRef(PortObject, index, ports.generation(index)))
 
-private release_region(index: u32)
-    val region = regions.at(index)
-    mm.free_frames(mm.frame_of(region.base), region.pages)
-    regions.release(index)
+port_at(object: ObjectRef) -> *Port = ports.at(object.index)
+
+// Free a port's slot once nothing waits on it. References to it go stale.
+destroy_port(object: ObjectRef)
+    val port = ports.at(object.index)
+    if !port.callers.empty() || !port.receivers.empty() then panic("vos: a port destroyed with waiters")
+    ports.release(object.index)
+
+// A region of a device's registers: `pages` pages at `base`, raising `interrupt`.
+create_device(base: mm.PhysAddr, pages: u64, interrupt: u32) -> Result[ObjectRef, Error]
+    val index = regions.take(Region(base, pages, 1, true, interrupt))?
+    Ok(ObjectRef(RegionObject, index, regions.generation(index)))
+
+region_at(object: ObjectRef) -> *Region = regions.at(object.index)
+
+// Free a region's slot once its last handle has gone. A device's pages are the device's; RAM's go
+// back to the page allocator.
+destroy_region(object: ObjectRef)
+    val region = regions.at(object.index)
+    if !region.device then mm.free_frames(mm.frame_of(region.base), region.pages)
+    regions.release(object.index)
+
+// Whether `object` still names the object it was made for. A reference's generation is odd, so
+// NO_OBJECT names nothing.
+live(object: ObjectRef) -> bool
+    if object.generation & 1 == 0 then return false
+    object.kind match
+        ProcessObject -> processes.generation(object.index) == object.generation
+        ThreadObject -> threads.generation(object.index) == object.generation
+        PortObject -> ports.generation(object.index) == object.generation
+        RegionObject -> regions.generation(object.index) == object.generation

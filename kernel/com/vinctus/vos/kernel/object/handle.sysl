@@ -49,9 +49,32 @@ install(process: *Process, handle: Handle) -> Result[u32, Error]
             return Ok(u32(number))
     Err(NoMemory)
 
-// The handle numbered `number` in `process`'s table, if there is one and its object is still there.
-lookup(process: *Process, number: u32) -> Option[Handle]
-    if usize(number) >= HANDLES then return None
+// What entry `number` of a table holds.
+enum Entry
+    Empty                       // no handle, or a number past the table
+    Stale(handle: Handle)       // a handle whose object is gone: a revoked port
+    Present(handle: Handle)
+
+entry(process: *Process, number: u32) -> Entry
+    if usize(number) >= HANDLES then return Empty
     process.handles.entries[number] match
-        Some(handle) -> if live(handle.object) then Some(handle) else None
-        None -> None
+        Some(handle) -> if live(handle.object) then Present(handle) else Stale(handle)
+        None -> Empty
+
+// How many entries of `process`'s table are free.
+free_entries(process: *Process) -> u32
+    var count: u32 = 0
+    for number in 0..<HANDLES
+        if process.handles.entries[number].is_none() then count += 1
+    count
+
+// Take handle `number` out of `process`'s table and answer it.
+remove(process: *Process, number: u32) -> Option[Handle]
+    if usize(number) >= HANDLES then return None
+    val handle = process.handles.entries[number]
+    process.handles.entries[number] = None
+    handle
+
+// A rights mask from the ABI's bits, and back.
+rights_of(bits: u32) -> Rights = Rights::Bits(u8(bits & 0x1f))
+bits_of(rights: Rights) -> u32 = u32(rights.bits)

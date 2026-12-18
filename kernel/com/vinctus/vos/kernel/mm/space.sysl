@@ -9,13 +9,14 @@ import sysl.raw.ptr_cast
 //   0 .. USER_BASE                     never mapped, so a null pointer and anything near it faults
 //   USER_BASE .. USER_LIMIT            the program's segments, where its image says (lib/rt/user.ld
 //                                      links at USER_BASE)
+//   USER_LIMIT .. the guard page       what `map` maps: a device's registers
 //   stack_bottom() - PAGE_SIZE         a guard page: never mapped, so running off the stack faults
 //   stack_bottom() .. USER_STACK_TOP   the stack, USER_STACK_PAGES pages, mapped from the start
 //   USER_STACK_TOP .. 2^48             unmapped
 //
-// Every page is mapped from a frame of its own, with user access, never executable at EL1, and
-// not-global: its translations are tagged with the space's ASID, so switching between processes
-// changes TTBR0 and flushes nothing. The tables themselves are frames too, reached through the
+// Every page is mapped from a frame of its own, except a device's registers, whose frame is the
+// device's, with user access, never executable at EL1, and not-global: its translations are tagged
+// with the space's ASID, so switching between processes changes TTBR0 and flushes nothing. The tables themselves are frames too, reached through the
 // kernel's linear map of RAM (`to_virt`). Every frame a space holds, table or page, is charged to
 // its process's quota, and all of them go back when the space is freed.
 //
@@ -87,9 +88,81 @@ map_user_page(space: *Space, va: u64, prot: UserProt, quota: *Quota) -> Result[P
     cpu.publish_tables()
     Ok(pa)
 
-// Where `va` leads in this space, if a page is mapped there: the physical address of the byte, and
+// Map the device page at `pa` at `va` (page aligned, not mapped yet), charged to `quota` like any
+// page: Device-nGnRE, never executable, writable at EL0 if `write` says. The frame is the device's,
+// so freeing the space does not give it to the page allocator.
+map_device_page(space: *Space, va: u64, pa: PhysAddr, write: bool,
+        quota: *Quota) -> Result[unit, Error]
+    val slot = leaf_slot(space, va, quota)?
+    if *slot != 0 then panic("vos: a device mapped over a mapped page")
+    charge(quota)?
+    val access = if write then UserRw else UserRo
+    *slot = LeafDesc(1, 1, Device, 0, access, Outer, 1, 1, frame_of(pa), 0, 0, 0, 0, 1, 1, BORROWED,
+        0).bits
+    space.pages += 1
+    cpu.publish_tables()
+    Ok(())
+
+// Unmap a page `map_device_page` mapped, refunding its charge.
+unmap_device_page(space: *Space, va: u64, quota: *Quota)
+    val slot = leaf_slot(space, va, quota) match
+        Ok(slot) -> slot
+        Err(_) -> return
+    if *slot == 0 then return
+    *slot = 0
+    space.pages -= 1
+    refund(quota)
+    cpu.flush_tlb_asid(space.asid)
+
+// Whether anything at all is mapped at `va`: RAM or a device.
+user_mapped(space: *Space, va: u64) -> bool
+    if va >= USER_STACK_TOP then return false
+    var table = table_of(space.root)
+    var level: u64 = 0
+    while level < 3
+        val word = table.entries[index(va, level)]
+        if word == 0 then return false
+        table = table_of(frame_address(TableDesc::Bits(word).next))
+        level += 1
+    table.entries[index(va, 3)] != 0
+
+// The software bit marking a leaf whose frame the space does not own.
+private const BORROWED: u4 = 1
+
+// Copy `length` bytes from user memory at `va` to `destination`, or answer false, copying nothing,
+// unless all of it is readable user memory of this space.
+copy_from_user(space: *Space, va: u64, destination: *u8, length: u64) -> bool
+    if !user_range(space, va, length, false) then return false
+    var done: u64 = 0
+    while done < length
+        val chunk = page_chunk(va + done, length - done)
+        val source = user_byte(space, va + done)
+        for offset in 0..<chunk
+            destination[usize(done + offset)] = source[usize(offset)]
+        done += chunk
+    true
+
+// Copy `length` bytes from `source` to user memory at `va`, or answer false, copying nothing,
+// unless all of it is writable user memory of this space.
+copy_to_user(space: *Space, va: u64, source: *const u8, length: u64) -> bool
+    if !user_range(space, va, length, true) then return false
+    var done: u64 = 0
+    while done < length
+        val chunk = page_chunk(va + done, length - done)
+        val destination = user_byte(space, va + done)
+        for offset in 0..<chunk
+            destination[usize(offset)] = source[usize(done + offset)]
+        done += chunk
+    true
+
+// How many of `remaining` bytes from `va` lie on its page.
+private page_chunk(va: u64, remaining: u64) -> u64
+    val room = PAGE_SIZE - (va & (PAGE_SIZE - 1))
+    if remaining < room then remaining else room
+
+// Where `va` leads in this space, if RAM is mapped there: the physical address of the byte, and
 // whether a user program may write it. A walk of the space's own tables, which is what a system
-// call checks a pointer against.
+// call checks a pointer against; a device's registers are not memory a call may name.
 user_translate(space: *Space, va: u64) -> Option[(PhysAddr, bool)]
     if va >= USER_STACK_TOP then return None
     var table = table_of(space.root)
@@ -102,6 +175,7 @@ user_translate(space: *Space, va: u64) -> Option[(PhysAddr, bool)]
     val word = table.entries[index(va, 3)]
     if word == 0 then return None
     val leaf = LeafDesc::Bits(word)
+    if leaf.attr == Device then return None
     Some((frame_address(leaf.oa) + (va & (PAGE_SIZE - 1)), leaf.ap == UserRw))
 
 // Whether all of `length` bytes from `va` are user memory of this space: inside the user range with
@@ -137,7 +211,8 @@ private free_level(table: PhysAddr, level: u64, quota: *Quota)
         val word = entries.entries[slot]
         if word == 0 then continue
         if level == 3
-            free_frame(LeafDesc::Bits(word).oa)
+            val leaf = LeafDesc::Bits(word)
+            if leaf.software & BORROWED == 0 then free_frame(leaf.oa)
             refund(quota)
         else
             free_level(frame_address(TableDesc::Bits(word).next), level + 1, quota)

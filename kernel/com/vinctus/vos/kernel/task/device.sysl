@@ -1,0 +1,109 @@
+module com.vinctus.vos.kernel.task
+
+import com.vinctus.vos.abi.{ACCESS_DENIED, BAD_HANDLE, BUSY, CLOSED, INVALID_ARGUMENT, MAP_BASE,
+    NO_MEMORY}
+import com.vinctus.vos.kernel.gic
+import com.vinctus.vos.kernel.mm
+import com.vinctus.vos.kernel.object
+import com.vinctus.vos.kernel.object.{Empty, Handle, NO_OBJECT, ObjectRef, Present, Region,
+    RegionObject, Rights, Stale}
+
+// Devices (ROADMAP.md, "Devices"). A device handle is a handle to a region whose pages are a
+// device's registers, holding `map`, `write` and `device`. `map` maps the registers into the
+// holder's space as Device memory. `irq_bind` routes the device's interrupt to `notify` on a port:
+// the kernel masks the line at the GIC when it fires, so a level-triggered device does not fire
+// again before its driver has dealt with it, and `irq_ack` unmasks it. The binding ends when the
+// device's last handle closes or the port goes.
+
+// An interrupt bound to a port.
+private struct Binding
+    bound: bool
+    device: ObjectRef
+    port: ObjectRef
+    bits: u64
+
+private const FIRST_SHARED: u32 = 32
+
+private var bindings: [96]Binding = [Binding(false, NO_OBJECT, NO_OBJECT, 0); 96]
+
+@assert(96 == gic.SPI_LIMIT - FIRST_SHARED, "a binding for every shared interrupt the GIC covers")
+
+// The device handle `raw` names in the running thread's table, holding `needed`.
+private device_handle(raw: u64, needed: Rights) -> Result[(Handle, *Region), i64]
+    val handle = object.entry(current_process(), handle_number(raw)) match
+        Present(handle) -> handle
+        Stale(handle) -> return Err(if handle.object.kind == RegionObject then CLOSED else BAD_HANDLE)
+        Empty -> return Err(BAD_HANDLE)
+    if handle.object.kind != RegionObject then return Err(BAD_HANDLE)
+    if !holds(handle.rights, needed) then return Err(ACCESS_DENIED)
+    val region = object.region_at(handle.object)
+    if !region.device then return Err(INVALID_ARGUMENT)
+    Ok((handle, region))
+
+// map(handle, address) -> 0
+private[task] map(raw: u64, address: u64) -> Answer
+    val (handle, region) = device_handle(raw, Rights(0, 0, 1, 0, 0, 0))?
+    val process = current_process()
+    val space = &process.space
+    val limit = mm.stack_bottom() - mm.PAGE_SIZE
+    val length = region.pages * mm.PAGE_SIZE
+    val inside = address >= MAP_BASE && address < limit && length <= limit - address
+    if address & (mm.PAGE_SIZE - 1) != 0 || !inside then return Err(INVALID_ARGUMENT)
+    for page in 0..<region.pages
+        if mm.user_mapped(space, address + page * mm.PAGE_SIZE) then return Err(INVALID_ARGUMENT)
+    val write = handle.rights.write == 1
+    for page in 0..<region.pages
+        val va = address + page * mm.PAGE_SIZE
+        val pa = region.base + page * mm.PAGE_SIZE
+        if mm.map_device_page(space, va, pa, write, &process.quota).is_err()
+            for mapped in 0..<page
+                mm.unmap_device_page(space, address + mapped * mm.PAGE_SIZE, &process.quota)
+            return Err(NO_MEMORY)
+    Ok(0)
+
+// irq_bind(device, port, bits) -> 0
+private[task] irq_bind(raw_device: u64, raw_port: u64, bits: u64) -> Answer
+    val (device, region) = device_handle(raw_device, Rights(0, 0, 0, 0, 1, 0))?
+    val port = object.entry(current_process(), handle_number(raw_port)) match
+        Present(handle) -> handle
+        Stale(handle) -> return Err(if handle.object.kind == object.PortObject then CLOSED else BAD_HANDLE)
+        Empty -> return Err(BAD_HANDLE)
+    if port.object.kind != object.PortObject then return Err(BAD_HANDLE)
+    if port.rights.send == 0 then return Err(ACCESS_DENIED)
+    val interrupt = region.interrupt
+    if interrupt < FIRST_SHARED || interrupt >= gic.SPI_LIMIT then return Err(INVALID_ARGUMENT)
+    if bits == 0 || bits >> 63 != 0 then return Err(INVALID_ARGUMENT)
+    val binding = &bindings[usize(interrupt - FIRST_SHARED)]
+    if binding.bound && object.live(binding.port) then return Err(BUSY)
+    *binding = Binding(true, device.object, port.object, bits)
+    gic.enable_shared(interrupt)
+    Ok(0)
+
+// irq_ack(device) -> 0
+private[task] irq_ack(raw_device: u64) -> Answer
+    val (device, region) = device_handle(raw_device, Rights(0, 0, 0, 0, 1, 0))?
+    val interrupt = region.interrupt
+    if interrupt < FIRST_SHARED || interrupt >= gic.SPI_LIMIT then return Err(INVALID_ARGUMENT)
+    val binding = &bindings[usize(interrupt - FIRST_SHARED)]
+    if !binding.bound || !same(binding.device, device.object) then return Err(INVALID_ARGUMENT)
+    if !object.live(binding.port) then return Err(CLOSED)
+    gic.enable_shared(interrupt)
+    Ok(0)
+
+// An interrupt from the GIC that is not the timer's: if it is bound, mask it and notify its port,
+// and answer whether it was.
+device_interrupt(id: u32) -> bool
+    if id < FIRST_SHARED || id >= gic.SPI_LIMIT then return false
+    val binding = &bindings[usize(id - FIRST_SHARED)]
+    if !binding.bound then return false
+    gic.disable_shared(id)
+    if object.live(binding.port) then post_bits(binding.port, binding.bits) else binding.bound = false
+    true
+
+// End the binding of a device whose last handle has closed.
+private[task] unbind_device(device: ObjectRef)
+    for index in 0..<bindings.len
+        val binding = &bindings[index]
+        if binding.bound && same(binding.device, device)
+            gic.disable_shared(u32(index) + FIRST_SHARED)
+            binding.bound = false

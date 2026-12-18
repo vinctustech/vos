@@ -15,10 +15,13 @@ import com.vinctus.vos.kernel.cpu
 //       there, through the vector table's lower-EL slots.
 //
 //   vos_leave_user(kernel) -> never
-//       Called from inside such an exception, on the same stack, when the thread has ended: load
-//       what `vos_enter_user` saved and return from it. Every frame in between (the vector code's,
-//       `vos_trap`'s, the system call's) is abandoned, so none of them may hold anything that needs
-//       releasing; they hold only raw pointers and integers.
+//       Called from inside such an exception, on the same stack, when the process `run_until` waits
+//       for has ended: load what `vos_enter_user` saved and return from it. Every frame in between
+//       (the vector code's, `vos_trap`'s, the scheduler's) is abandoned, so none of them may hold
+//       anything that needs releasing; they hold only raw pointers and integers.
+//
+// In between, the scheduler switches threads without coming back here: an exception from one
+// thread may return to another, whose registers it puts in the frame (schedule.sysl).
 //
 // `Context`'s offsets are pinned by the `@assert`s below, and `cpu.Frame`'s by trap.sysl's.
 asm
@@ -84,7 +87,8 @@ private const SP_EL0: usize = offsetof(cpu.Frame, sp_el0)
 @assert(offsetof(cpu.Frame, registers) == 0, "x0-x30 are loaded from the frame's base")
 
 private[task] extern "vos_enter_user" enter_user(kernel: *Context, registers: *cpu.Frame)
+@abandons
 private[task] extern "vos_leave_user" leave_user(kernel: *Context) -> never
 
-// Where `run` is while a thread runs at EL0. One core runs one thread at a time, so there is one.
+// Where `run_until` is while threads run at EL0. There is one core, and one kernel stack.
 private[task] var kernel: Context = Context([0; 12], 0)

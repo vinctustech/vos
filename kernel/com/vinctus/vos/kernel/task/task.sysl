@@ -1,31 +1,97 @@
 module com.vinctus.vos.kernel.task
 
-import com.vinctus.vos.abi.{BAD_ADDRESS, DEBUG_WRITE, NO_SUCH_CALL, THREAD_EXIT}
-import com.vinctus.vos.kernel.cpu
 import com.vinctus.vos.kernel.error.Error
 import com.vinctus.vos.kernel.loader
+import com.vinctus.vos.kernel.log
 import com.vinctus.vos.kernel.mm
 import com.vinctus.vos.kernel.object
-import com.vinctus.vos.kernel.object.{Exited, Killed, Running, Thread}
-import com.vinctus.vos.kernel.pl011.{put_byte, put_dec, put_hex, put_str}
+import com.vinctus.vos.kernel.object.{AwaitingReply, Calling, Ended, Handle, NO_OBJECT, NO_THREAD,
+    ObjectRef, Rights}
+import com.vinctus.vos.kernel.pl011
 
-// Tasks: a process with one thread, made from a program the kernel carries, run at EL0 until its
-// thread ends, then reclaimed. There is no scheduler yet, so the kernel runs one task at a time and
-// waits for it.
+// Tasks: processes made from the programs the kernel carries, each with one thread, until
+// milestone 4's `init` starts programs itself.
 //
-// A task's thread leaves user mode only by exception. A system call returns to it; `thread_exit` or
-// a fault ends it, and the kernel goes back to `run` through `vos_leave_user` (user.sysl).
+// The kernel starts the console server first. It begins with its port's `receive` handle as handle
+// 0 and the PL011's device handle as handle 1 (com.vinctus.vos.abi.CONSOLE_PORT_HANDLE and
+// CONSOLE_UART_HANDLE); every program after it begins with a `send` handle to that port as handle
+// 0 (CONSOLE_HANDLE). The device handle is the kernel's knowledge of QEMU `virt`'s PL011, not read
+// from the device tree: its registers' page at 0x0900_0000 and shared interrupt 1, INTID 33.
+//
+// When a thread ends, or the kernel ends it, its process is reclaimed with its last thread: its
+// handles closed, its address space freed, and every call still waiting on it answered CLOSED.
 
 // How many frames a task's process may hold, tables and pages together: 256 KiB.
 private const TASK_QUOTA: u64 = 64
 
-// The thread running at EL0, or null while the kernel runs for itself.
-private var current: *Thread = null
+// The PL011's interrupt: shared peripheral interrupt 1.
+private const UART_INTERRUPT: u32 = 33
 
-// Load `image` as a new process with one thread and run it until the thread ends; then reclaim the
-// thread, the process, its address space and its handles. How the thread ended is reported on the
-// console: an exit here, a fault when the thread is killed.
+// No process: the console before it starts and after it ends.
+private const NO_PROCESS: u32 = 0xffff_ffff
+
+private var console: u32 = NO_PROCESS
+private var console_port: ObjectRef = NO_OBJECT
+
+// Whether the console server owes a reply, in which case it may be transmitting.
+private[task] console_owes() -> bool = console != NO_PROCESS && object.process_at(console).owed != 0
+
+// Start the console server from `image`, ready to run, with its port and the PL011.
+start_console(image: []const u8) -> Result[unit, Error]
+    val process_index = load_program(image)?
+    val process = object.process_at(process_index)
+    val port = object.create_port() match
+        Ok(port) -> port
+        Err(error) ->
+            abandon(process_index)
+            return Err(error)
+    val receive = Rights(0, 1, 0, 0, 0, 0)
+    if object.install(process, Handle(port, receive)).is_err()
+        object.destroy_port(port)
+        abandon(process_index)
+        return Err(NoMemory)
+    val uart = object.create_device(mm.PhysAddr(u64(pl011.BASE)), 1, UART_INTERRUPT) match
+        Ok(uart) -> uart
+        Err(error) ->
+            abandon(process_index)
+            return Err(error)
+    if object.install(process, Handle(uart, Rights(0, 0, 1, 1, 1, 0))).is_err()
+        object.destroy_region(uart)
+        abandon(process_index)
+        return Err(NoMemory)
+    console = process_index
+    console_port = port
+    Ok(())
+
+// Start `image` as a program and run threads until it has ended.
 run_program(image: []const u8) -> Result[unit, Error]
+    val process_index = start_program(image)?
+    run_until(process_index)
+    Ok(())
+
+// Start `image` as a program, ready to run, with its console handle, and answer its process.
+start_program(image: []const u8) -> Result[u32, Error]
+    val process_index = load_program(image)?
+    if object.live(console_port)
+        val send = Rights(1, 0, 0, 0, 0, 0)
+        if object.install(object.process_at(process_index), Handle(console_port, send)).is_err()
+            abandon(process_index)
+            return Err(NoMemory)
+    Ok(process_index)
+
+// End every process still there, as at power-off, reporting each.
+end_all()
+    for index in 0..<object.process_capacity()
+        if !object.process_in_use(index) then continue
+        log.text("vos: task ")
+        log.decimal(object.process_at(index).id)
+        log.text(" ended at power-off")
+        log.end_line()
+        abandon(index)
+    log.hold(false)
+
+// A process from `image`, with one thread on the run queue.
+private load_program(image: []const u8) -> Result[u32, Error]
     val process_index = object.create_process(TASK_QUOTA)?
     val process = object.process_at(process_index)
     val loaded = loader.load(image, &process.space, &process.quota) match
@@ -38,76 +104,64 @@ run_program(image: []const u8) -> Result[unit, Error]
         Err(error) ->
             object.destroy_process(process_index)
             return Err(error)
+    make_ready(thread_index)
+    Ok(process_index)
 
-    run(object.thread_at(thread_index), process)
-
-    val thread = object.thread_at(thread_index)
-    if thread.state == Exited
-        put_str("vos: task ")
-        put_dec(process.id)
-        put_str(" exited with status ")
-        put_dec(thread.status)
-        put_str("\n")
-    object.destroy_thread(thread_index)
-    object.destroy_process(process_index)
-    Ok(())
-
-// Run `thread` at EL0 in its process's address space until it ends.
-private run(thread: *Thread, process: *object.Process)
-    thread.state = Running
-    current = thread
-    mm.switch_ttbr0(mm.ttbr0_of(&process.space))
-    enter_user(&kernel, &thread.registers)
-    mm.switch_ttbr0(mm.kernel_ttbr0())
-    current = null
-
-// A system call from the running thread: the number in x8, the arguments from x0, the answer to x0.
-system_call(frame: *cpu.Frame)
-    val number = frame.registers[8]
-    if number == THREAD_EXIT
-        end_current(Exited, frame.registers[0])
-    else if number == DEBUG_WRITE
-        frame.registers[0] = answer(debug_write(frame.registers[0], frame.registers[1]))
-    else
-        frame.registers[0] = answer(NO_SUCH_CALL)
-
-// An answer as x0 holds it: a negative error is its two's complement.
-private answer(value: i64) -> u64 = u64.wrap(value)
-
-// TEMPORARY: removed once milestone 3's console server exists, when a program prints by IPC.
-// Write `length` bytes of the running thread's memory from `address` to the console, a page at a
-// time, once every byte is known to be readable user memory.
-private debug_write(address: u64, length: u64) -> i64
-    val space = &object.process_at(current.process).space
-    if !mm.user_range(space, address, length, false) then return BAD_ADDRESS
-    var done: u64 = 0
-    while done < length
-        val at = address + done
-        val room = mm.PAGE_SIZE - (at & (mm.PAGE_SIZE - 1))
-        val chunk = if length - done < room then length - done else room
-        val bytes = mm.user_byte(space, at)
-        for offset in 0..<chunk
-            put_byte(bytes[offset])
-        done += chunk
-    i64(length)
+// End the running thread with `thread_exit(status)`.
+private[task] exit_current(status: u64)
+    log.text("vos: task ")
+    log.decimal(current_process().id)
+    log.text(" exited with status ")
+    log.decimal(status)
+    log.end_line()
+    end_thread(current)
 
 // Kill the running thread for a fault: `cause` names the exception and `address` is where it was.
 // The report is one line, and the kernel carries on.
-kill(cause: string, address: u64) -> never
-    put_str("vos: task ")
-    put_dec(object.process_at(current.process).id)
-    put_str(" killed: ")
-    put_str(cause)
-    put_str(" at ")
-    put_hex(address)
-    put_str("\n")
-    end_current(Killed, 0)
+kill(cause: string, address: u64)
+    log.text("vos: task ")
+    log.decimal(current_process().id)
+    log.text(" killed: ")
+    log.text(cause)
+    log.text(" at ")
+    log.hex(address)
+    log.end_line()
+    end_thread(current)
 
-// Whether a thread is running at EL0, and so whether an exception from a lower level is one of its.
-running() -> bool = current != null
+// End every thread of process `process_index`, which goes with the last of them.
+private abandon(process_index: u32)
+    val process = object.process_at(process_index)
+    if process.threads == 0
+        end_process(process_index)
+        return
+    for index in 0..<object.thread_capacity()
+        if object.thread_in_use(index) && object.thread_at(index).process == process_index
+            end_thread(index)
 
-// End the running thread in `state`, recording `status`, and go back to `run`.
-private end_current(state: object.ThreadState, status: u64) -> never
-    current.state = state
-    current.status = status
-    leave_user(&kernel)
+// End thread `index` wherever it is: off any queue, a call it was making withdrawn, and its slot
+// freed; its process goes with its last thread.
+private end_thread(index: u32)
+    val thread = object.thread_at(index)
+    val process_index = thread.process
+    object.unlink(index)
+    if thread.state == Calling
+        drop_message_handles(&thread.message)
+    else if thread.state == AwaitingReply
+        object.process_at(thread.server).owed -= 1
+    thread.state = Ended
+    if index == current then current = NO_THREAD
+    object.destroy_thread(index)
+    if object.process_at(process_index).threads == 0 then end_process(process_index)
+
+// Reclaim a process whose threads have all ended: close its handles, answer CLOSED to every call
+// it had received and not replied to, and free it.
+private end_process(process_index: u32)
+    val process = object.process_at(process_index)
+    for number in 0..<object.HANDLES
+        close_handle(process, u32(number))
+    fail_owed_calls(process_index)
+    if process_index == console
+        console = NO_PROCESS
+        console_port = NO_OBJECT
+    object.destroy_process(process_index)
+    if process_index == awaited then awaited_ended = true

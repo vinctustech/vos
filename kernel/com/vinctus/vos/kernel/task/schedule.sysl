@@ -1,0 +1,134 @@
+module com.vinctus.vos.kernel.task
+
+import com.vinctus.vos.abi.{FOREVER, TIMED_OUT}
+import com.vinctus.vos.kernel.cpu
+import com.vinctus.vos.kernel.log
+import com.vinctus.vos.kernel.mm
+import com.vinctus.vos.kernel.object
+import com.vinctus.vos.kernel.object.{NO_THREAD, Process, Ready, Running, Thread, ThreadQueue, Waiting}
+import com.vinctus.vos.kernel.timer
+import sysl.sync.Ordering
+
+// The scheduler: round robin over one run queue, on one core, with one kernel stack.
+//
+// A thread that is not running is its saved registers and nothing else: the kernel keeps no stack
+// for it. Every exception from EL0 copies the frame the vector code built into the running thread's
+// `registers` (`save`), works on those, and then `resume` picks the thread to return to and copies
+// its registers into the frame, switching TTBR0 to its process's tables and ASID. A system call
+// that has to wait records what it waits for and leaves the thread off the run queue; whoever ends
+// the wait writes the call's answer into the thread's saved x0 (`finish`) and queues it.
+//
+// The timer's tick (100 Hz) asks for a switch, so a thread runs at most one tick before the next
+// ready one gets the processor; `yield` asks for one at once. With nothing ready the kernel sleeps
+// in `wfi` with IRQs unmasked, and an interrupt that readies a thread wakes it.
+
+// The running thread's pool index, or NO_THREAD while the kernel runs for itself or idles.
+private[task] var current: u32 = NO_THREAD
+
+private var run_queue: ThreadQueue = ThreadQueue()
+
+// The tick or a `yield` asked for the next ready thread to run.
+private var switch_wanted: bool = false
+
+// The process `run_until` runs threads until, and whether it has ended.
+private[task] var awaited: u32 = NO_AWAITED
+private[task] var awaited_ended: bool = false
+private const NO_AWAITED: u32 = 0xffff_ffff
+
+// Whether threads are scheduled yet: the boot's ticks come before there are any.
+private var scheduling: bool = false
+
+// Whether a thread is running at EL0, and so whether an exception from a lower level is one of its.
+running() -> bool = current != NO_THREAD
+
+private[task] current_thread() -> *Thread = object.thread_at(current)
+private[task] current_process() -> *Process = object.process_at(current_thread().process)
+
+// Keep what the running thread's exception saved as its registers.
+save(frame: *cpu.Frame) = current_thread().registers = *frame
+
+// Thread `index` may run: to the back of the run queue.
+private[task] make_ready(index: u32)
+    object.thread_at(index).state = Ready
+    object.enqueue(&run_queue, index)
+
+// End thread `index`'s wait in a system call with `answer` in its x0, and make it ready.
+private[task] finish(index: u32, answer: i64)
+    object.unlink(index)
+    object.thread_at(index).registers.registers[0] = u64.wrap(answer)
+    make_ready(index)
+
+// Ask for a switch at the end of this exception.
+private[task] want_switch() = switch_wanted = true
+
+// Run threads, starting with the first ready one, until process `process` has ended; then come
+// back with TTBR0 the kernel's. Something must be ready.
+private[task] run_until(process: u32)
+    awaited = process
+    awaited_ended = false
+    scheduling = true
+    val next = object.dequeue(&run_queue)
+    if next == NO_THREAD then panic("vos: nothing to run")
+    switch_to(next)
+    log.hold(console_owes())
+    enter_user(&kernel, &object.thread_at(next).registers)
+    mm.switch_ttbr0(mm.kernel_ttbr0())
+    awaited = NO_AWAITED
+
+// Called at the end of every exception from EL0, once the running thread's `registers` say what it
+// does next: put in `frame` the registers of the thread to return to. That is the running thread
+// unless it blocked or ended, or a switch was asked for and another thread is ready; with none
+// ready, the kernel idles until one is.
+resume(frame: *cpu.Frame)
+    log.hold(console_owes())
+    if awaited_ended
+        current = NO_THREAD
+        mm.switch_ttbr0(mm.kernel_ttbr0())
+        log.hold(false)
+        leave_user(&kernel)
+    if current != NO_THREAD && current_thread().state == Running
+        if !switch_wanted || run_queue.empty()
+            switch_wanted = false
+            *frame = current_thread().registers
+            return
+        make_ready(current)
+    loop
+        val next = object.dequeue(&run_queue)
+        if next != NO_THREAD
+            switch_to(next)
+            *frame = object.thread_at(next).registers
+            return
+        idle()
+
+// Make thread `index` the running one, in its process's address space.
+private switch_to(index: u32)
+    val thread = object.thread_at(index)
+    thread.state = Running
+    current = index
+    switch_wanted = false
+    mm.switch_ttbr0(mm.ttbr0_of(&object.process_at(thread.process).space))
+
+// Nothing is ready: sleep until an interrupt. IRQs are masked here, as everywhere in the kernel,
+// so the one that wakes `wfi` stays pending until they are unmasked, is taken (through the vector
+// table's slot for the kernel's own IRQs) and may ready a thread; then they are masked again.
+private idle()
+    current = NO_THREAD
+    mm.switch_ttbr0(mm.kernel_ttbr0())
+    asm
+        [aarch64] "wfi"
+        [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+    write_pstate("daifclr", 2)
+    isb()
+    write_pstate("daifset", 2)
+
+// The timer's tick: the running thread's slice is over, and every `wait` whose deadline has come
+// answers TIMED_OUT.
+tick()
+    if !scheduling then return
+    switch_wanted = true
+    val now = timer.ticks.load(Ordering.Relaxed)
+    for index in 0..<object.thread_capacity()
+        if !object.thread_in_use(index) then continue
+        val thread = object.thread_at(index)
+        if thread.state == Waiting && thread.deadline != FOREVER && now >= thread.deadline
+            finish(index, TIMED_OUT)

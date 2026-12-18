@@ -6,8 +6,9 @@ import sysl.raw.ptr_cast
 
 // A fixed number of slots for one kind of kernel object, in frames taken once at boot and never
 // given back. A slot is taken and released in constant time from a free list, and each slot has a
-// generation, bumped when it is released, so a reference made while the object lived names it and
-// no object that takes its slot later.
+// generation, bumped when it is taken and again when it is released, so a reference made while the
+// object lived names it and no object that takes its slot later, and a slot is in use exactly while
+// its generation is odd.
 struct Pool[T]
     slots: *T
     generations: *u32
@@ -21,6 +22,7 @@ struct Pool[T]
         if self.first_free == self.capacity then return Err(NoMemory)
         val index = self.first_free
         self.first_free = self.links[index]
+        self.generations[index] += 1
         self.slots[index] = value
         self.live += 1
         Ok(index)
@@ -37,6 +39,9 @@ struct Pool[T]
 
     // Slot `index`'s generation: what a reference to its object made now records.
     generation(*self, index: u32) -> u32 = self.generations[index]
+
+    // Whether slot `index` holds an object.
+    in_use(*self, index: u32) -> bool = index < self.capacity && self.generations[index] & 1 == 1
 
 // A pool of `capacity` slots, every one free, in contiguous frames.
 new_pool[T](capacity: u32) -> Result[Pool[T], Error]
