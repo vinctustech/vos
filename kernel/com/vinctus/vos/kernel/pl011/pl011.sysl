@@ -28,6 +28,26 @@ put_str(s: string)
     for b in s.bytes
         put_byte(b)
 
+// Write `value` as 0x and sixteen hexadecimal digits, allocating nothing, for a register report.
+put_hex(value: u64)
+    put_str("0x")
+    for index in 0..<16
+        val digit = u8((value >> u64(60 - 4 * index)) & 0xf)
+        put_byte(if digit < 10 then u8('0') + digit else u8('a') + digit - 10)
+
+// Write `value` in decimal, allocating nothing.
+put_dec(value: u64)
+    var digits: [20]u8 = [0; 20]
+    var remaining = value
+    var index: usize = 20
+    loop
+        index -= 1
+        digits[index] = u8('0') + u8(remaining % 10)
+        remaining /= 10
+        if remaining == 0 then break
+    for position in index..<20
+        put_byte(digits[position])
+
 // The standard library's `print` writes through C's `putchar`; a freestanding image has no C library,
 // so the UART supplies it.
 @export("putchar")

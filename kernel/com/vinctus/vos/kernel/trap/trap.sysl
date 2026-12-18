@@ -1,0 +1,228 @@
+module com.vinctus.vos.kernel.trap
+
+import com.vinctus.vos.kernel.gic
+import com.vinctus.vos.kernel.pl011.{put_dec, put_hex, put_str}
+import com.vinctus.vos.kernel.psci.system_off
+import com.vinctus.vos.kernel.timer
+
+// Exception entry. The processor jumps to `VBAR_EL1` plus a fixed offset chosen by what happened
+// and where it was running: sixteen 128-byte slots, four groups of four (synchronous, IRQ, FIQ,
+// SError) for "this EL on SP_EL0", "this EL on SP_ELx", "a lower EL in AArch64" and "a lower EL in
+// AArch32".
+//
+// Every slot does the same thing: make room for a `Frame` on the stack, save x0 and x1, put the
+// slot's number in x1 and branch to the shared tail, which saves the rest, calls
+// `vos_trap(frame, slot)`, and restores everything from the frame, `ELR_EL1` and `SPSR_EL1`
+// included, so a handler that changes `frame.elr` changes where `eret` returns to.
+//
+// The frame's size and where the tail saves x30, ELR, SPSR and SP_EL0 are `Frame`'s own, written in
+// as `{FRAME}`, `{X30}` and `{SPSR}`; each `stp` stores a pair, which the `@assert`s below hold
+// adjacent. x0-x29 go at their index times eight, `Frame.registers` starting the frame. The kernel
+// is compiled `general_regs_only`, so no FP/SIMD register needs saving.
+@align(2048)
+@section(".text.vectors")
+asm
+    [aarch64]
+        ".globl vos_vectors"
+        "vos_vectors:"
+        ".irp slot, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        ".balign 128"
+        "sub sp, sp, #{FRAME}"
+        "stp x0, x1, [sp, #0]"
+        "mov x1, #\\slot"
+        "b vos_trap_entry"
+        ".endr"
+        ".balign 128"
+        "vos_trap_entry:"
+        "stp x2, x3, [sp, #16]"
+        "stp x4, x5, [sp, #32]"
+        "stp x6, x7, [sp, #48]"
+        "stp x8, x9, [sp, #64]"
+        "stp x10, x11, [sp, #80]"
+        "stp x12, x13, [sp, #96]"
+        "stp x14, x15, [sp, #112]"
+        "stp x16, x17, [sp, #128]"
+        "stp x18, x19, [sp, #144]"
+        "stp x20, x21, [sp, #160]"
+        "stp x22, x23, [sp, #176]"
+        "stp x24, x25, [sp, #192]"
+        "stp x26, x27, [sp, #208]"
+        "stp x28, x29, [sp, #224]"
+        "mrs x2, elr_el1"
+        "mrs x3, spsr_el1"
+        "mrs x4, sp_el0"
+        "stp x30, x2, [sp, #{X30}]"
+        "stp x3, x4, [sp, #{SPSR}]"
+        "mov x0, sp"
+        "bl vos_trap"
+        "ldp x3, x4, [sp, #{SPSR}]"
+        "ldp x30, x2, [sp, #{X30}]"
+        "msr elr_el1, x2"
+        "msr spsr_el1, x3"
+        "msr sp_el0, x4"
+        "ldp x0, x1, [sp, #0]"
+        "ldp x2, x3, [sp, #16]"
+        "ldp x4, x5, [sp, #32]"
+        "ldp x6, x7, [sp, #48]"
+        "ldp x8, x9, [sp, #64]"
+        "ldp x10, x11, [sp, #80]"
+        "ldp x12, x13, [sp, #96]"
+        "ldp x14, x15, [sp, #112]"
+        "ldp x16, x17, [sp, #128]"
+        "ldp x18, x19, [sp, #144]"
+        "ldp x20, x21, [sp, #160]"
+        "ldp x22, x23, [sp, #176]"
+        "ldp x24, x25, [sp, #192]"
+        "ldp x26, x27, [sp, #208]"
+        "ldp x28, x29, [sp, #224]"
+        "add sp, sp, #{FRAME}"
+        "eret"
+    [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+
+// The table's first instruction. Only its address is ever taken.
+extern vos_vectors: u8
+
+// What the entry code saved, in the order it saved it: x0 to x30, then where the exception was
+// taken (`ELR_EL1`), the PSTATE it interrupted (`SPSR_EL1`), and the EL0 stack pointer (`SP_EL0`).
+struct Frame
+    registers: [31]u64
+    elr: u64
+    spsr: u64
+    sp_el0: u64
+
+private const FRAME: usize = sizeof(Frame)
+private const X30: usize = offsetof(Frame, registers) + 30 * 8
+private const SPSR: usize = offsetof(Frame, spsr)
+
+@assert(FRAME % 16 == 0, "the stack pointer stays 16-byte aligned with a Frame on it")
+@assert(offsetof(Frame, registers) == 0, "the vector code saves x0-x29 from the frame's base")
+@assert(offsetof(Frame, elr) == X30 + 8, "one stp saves x30 and ELR_EL1")
+@assert(offsetof(Frame, sp_el0) == SPSR + 8, "one stp saves SPSR_EL1 and SP_EL0")
+
+// The slots the kernel takes an exception in: it runs at EL1 on SP_EL1, the second group of four.
+private const SYNC_CURRENT: u64 = 4
+private const IRQ_CURRENT: u64 = 5
+
+// `ESR_EL1`, as its fields. The struct is the 64-bit register: the first field is the low bits.
+@packed
+struct Syndrome
+    iss: u25                    // [24:0]  the class's own details
+    il: u1                      // [25]    the trapped instruction was 32 bits
+    ec: u6                      // [31:26] the exception class
+    iss2: u5                    // [36:32]
+    res0: u27                   // [63:37]
+
+// The exception classes VOS names (Arm ARM D19.2.40, ESR_ELx.EC). The others are reserved or belong
+// to features VOS does not use, and are printed by number.
+enum ExceptionClass: u6
+    Unknown = 0x00
+    WaitForInterrupt = 0x01
+    FpAccess = 0x07
+    IllegalState = 0x0e
+    Svc = 0x15
+    Hvc = 0x16
+    Smc = 0x17
+    SystemRegister = 0x18
+    InstructionAbortLower = 0x20
+    InstructionAbort = 0x21
+    PcAlignment = 0x22
+    DataAbortLower = 0x24
+    DataAbort = 0x25
+    SpAlignment = 0x26
+    SError = 0x2f
+    BreakpointLower = 0x30
+    Breakpoint = 0x31
+    StepLower = 0x32
+    Step = 0x33
+    WatchpointLower = 0x34
+    Watchpoint = 0x35
+    Brk = 0x3c
+
+// The immediate of the one `brk` the kernel executes on purpose (`breakpoint`), the only one it
+// resumes after. Every other `brk` is the compiler's: the trap after a failed check (bounds,
+// overflow, an unreachable arm), where carrying on would run past the failure.
+const RESUMABLE_BRK: u64 = 0x56
+
+// Install the vector table. Until this runs, an exception jumps to whatever `VBAR_EL1` held at
+// reset. The `isb` makes the new base take effect before the next instruction can fault.
+install()
+    write_sysreg("vbar_el1", u64(usize(&vos_vectors)))
+    isb()
+
+// Let IRQs in: clear PSTATE.I.
+unmask_irqs() = write_pstate("daifclr", 2)
+
+// Keep IRQs out: set PSTATE.I. One that arrives meanwhile stays pending.
+mask_irqs() = write_pstate("daifset", 2)
+
+// Sleep until an interrupt is pending, whether or not PSTATE.I masks it. The block clobbers memory,
+// so whatever the loop around it reads is read again after it.
+wait_for_interrupt()
+    asm
+        [aarch64] "wfi"
+        [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+
+// Take a `brk` the handler recognises and resumes after.
+breakpoint()
+    asm
+        [aarch64] "brk #{RESUMABLE_BRK}"
+        [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS runs on aarch64 only"
+
+// The one function every vector slot calls, with the saved registers and the slot's number. What it
+// leaves in `frame` is what the interrupted code resumes with.
+@export("vos_trap")
+vos_trap(frame: *Frame, slot: u64)
+    if slot == IRQ_CURRENT
+        interrupt()
+    else if slot == SYNC_CURRENT
+        synchronous(frame)
+    else
+        put_str("vos: exception in vector slot ")
+        put_dec(slot)
+        details(read_sysreg("esr_el1"), frame)
+        system_off()
+
+// An IRQ: ask the GIC which interrupt it is, handle it, and tell the GIC it is done.
+private interrupt()
+    val id = gic.acknowledge()
+    if id == gic.SPURIOUS then return
+    if id == timer.IRQ
+        timer.interrupt()
+    else
+        put_str("vos: unexpected interrupt ")
+        put_dec(u64(id))
+        put_str("\n")
+    gic.complete(id)
+
+// A synchronous exception: an instruction that trapped. The kernel's own `brk` resumes at the next
+// instruction; anything else is a fault the kernel cannot recover from, reported before it stops.
+private synchronous(frame: *Frame)
+    val raw = read_sysreg("esr_el1")
+    val syndrome = Syndrome::Bits(raw)
+    // A `brk`'s syndrome holds its 16-bit immediate in ISS[15:0].
+    val immediate = u64(syndrome.iss) & 0xffff
+    val class = ExceptionClass.try(syndrome.ec)
+    if class == Some(ExceptionClass.Brk) && immediate == RESUMABLE_BRK
+        put_str("vos: breakpoint trapped\n")
+        frame.elr += 4
+        return
+
+    put_str("vos: exception ")
+    class match
+        Some(known) -> put_str(ExceptionClass::Image(known))
+        None ->
+            put_str("class ")
+            put_hex(u64(syndrome.ec))
+    details(raw, frame)
+    system_off()
+
+// The rest of a report's line: the syndrome, where the exception was taken, and the faulting
+// address.
+private details(raw: u64, frame: *Frame)
+    put_str(" esr=")
+    put_hex(raw)
+    put_str(" elr=")
+    put_hex(frame.elr)
+    put_str(" far=")
+    put_hex(read_sysreg("far_el1"))
+    put_str("\n")

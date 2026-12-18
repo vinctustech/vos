@@ -1,7 +1,10 @@
 // VOS — a microkernel for aarch64 on QEMU's `virt` machine.
 
-import com.vinctus.vos.kernel.pl011.put_str
+import com.vinctus.vos.kernel.gic
+import com.vinctus.vos.kernel.pl011.{put_dec, put_str}
 import com.vinctus.vos.kernel.psci.system_off
+import com.vinctus.vos.kernel.timer
+import com.vinctus.vos.kernel.trap
 import sysl.raw.ptr_cast
 
 extern __bss_start: u8
@@ -21,14 +24,38 @@ asm
         "b kmain"
     [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "VOS boots on aarch64 only"
 
+// The timer's rate, and how many of its interrupts the boot waits for.
+private const TICK_HERTZ: u64 = 100
+private const BOOT_TICKS: u64 = 10
+
 @export("kmain")
 kmain(dtb_pa: u64) -> never
     zero_bss()
-    put_str("vos: hello\n")
     val el = (read_sysreg("CurrentEL") >> 2) & 3
     if el != 1
         put_str("vos: expected EL1\n")
+    trap.install()
+    gic.init()
+    gic.enable(timer.IRQ)
+    timer.start(TICK_HERTZ)
+    wait_for_ticks(BOOT_TICKS)
+    timer.stop()
+    put_str("vos: ")
+    put_dec(timer.ticks)
+    put_str(" timer ticks\n")
+    trap.breakpoint()
+    put_str("vos: hello\n")
     system_off()
+
+// Sleep until the timer has ticked `count` times, and answer with IRQs masked. The count is tested
+// with IRQs masked, so a tick cannot arrive between the test and the `wfi` and leave it sleeping;
+// `wfi` wakes on the pending interrupt, which is taken once IRQs are unmasked.
+private wait_for_ticks(count: u64)
+    loop
+        trap.mask_irqs()
+        if timer.ticks >= count then return
+        trap.wait_for_interrupt()
+        trap.unmask_irqs()
 
 private zero_bss()
     var address = usize(&__bss_start)

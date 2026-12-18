@@ -1,0 +1,144 @@
+module com.vinctus.vos.kernel.gic
+
+import com.vinctus.vos.kernel.pl011.put_str
+import com.vinctus.vos.kernel.psci.system_off
+import sysl.raw.ptr_cast
+
+// The Arm Generic Interrupt Controller, version 3, as QEMU's `virt` machine provides it with
+// `gic-version=3`. Under HVF that is the only GIC there is: QEMU hands the guest the hypervisor's
+// own GICv3.
+//
+// Three parts: the distributor at 0x0800_0000 (shared interrupts, and the global enable), this
+// processor's redistributor at 0x080A_0000 (its private interrupts: SGIs and PPIs, the timer's
+// among them), and the CPU interface, which in GICv3 is the ICC_* system registers rather than
+// memory.
+//
+// The MMU is off, so a physical address is the address, and every access is Device memory.
+
+// The distributor: the global enable, and the configuration of the shared peripheral interrupts
+// (SPIs, 32 and up), a bit, two bits or a byte per interrupt in banks of 32-bit registers, and a
+// 64-bit routing register each. The banks are sized for INTIDs below 128, which covers every device
+// `virt` wires.
+private struct Distributor
+    ctlr: volatile u32                  // 0x000
+    reserved0: [31]u32                  // 0x004 .. 0x07f
+    igroupr: [32]volatile u32           // 0x080 group, a bit per interrupt
+    isenabler: [32]volatile u32         // 0x100 set-enable, a bit per interrupt
+    reserved1: [160]u32                 // 0x180 .. 0x3ff
+    ipriorityr: [256]volatile u32       // 0x400 priority, a byte per interrupt
+    reserved2: [256]u32                 // 0x800 .. 0xbff
+    icfgr: [64]volatile u32             // 0xc00 trigger, two bits per interrupt
+    reserved3: [5312]u32                // 0xd00 .. 0x5fff
+    irouter: [128]volatile u64          // 0x6000 routing, one register per interrupt
+
+@assert(offsetof(Distributor, igroupr) == 0x080, "GICD_IGROUPR is at 0x080")
+@assert(offsetof(Distributor, isenabler) == 0x100, "GICD_ISENABLER is at 0x100")
+@assert(offsetof(Distributor, ipriorityr) == 0x400, "GICD_IPRIORITYR is at 0x400")
+@assert(offsetof(Distributor, icfgr) == 0xc00, "GICD_ICFGR is at 0xc00")
+@assert(offsetof(Distributor, irouter) == 0x6000, "GICD_IROUTER is at 0x6000")
+
+private const CTLR_ENABLE_GRP1: u32 = 1 << 1
+private const CTLR_ARE: u32 = 1 << 4         // affinity routing, which GICv3 private interrupts use
+
+// A redistributor is two 64 KiB frames. The first holds its identity and power state.
+private struct RedistributorControl
+    ctlr: volatile u32                  // 0x000
+    iidr: volatile u32                  // 0x004
+    typer: volatile u64                 // 0x008 read whole: under HVF either 32-bit half reads as 0
+    statusr: volatile u32               // 0x010
+    waker: volatile u32                 // 0x014
+
+@assert(offsetof(RedistributorControl, typer) == 0x008, "GICR_TYPER is at 0x008")
+@assert(offsetof(RedistributorControl, waker) == 0x014, "GICR_WAKER is at 0x014")
+
+private const WAKER_PROCESSOR_SLEEP: u32 = 1 << 1
+private const WAKER_CHILDREN_ASLEEP: u32 = 1 << 2
+
+// The second frame holds the private interrupts' configuration, one bit (or one priority byte) per
+// interrupt ID 0-31.
+private struct Redistributor
+    reserved0: [32]u32                  // 0x000 .. 0x07f
+    igroupr0: volatile u32              // 0x080 group
+    reserved1: [31]u32                  // 0x084 .. 0x0ff
+    isenabler0: volatile u32            // 0x100 set-enable
+    reserved2: [191]u32                 // 0x104 .. 0x3ff
+    ipriorityr: [8]volatile u32         // 0x400 priority, a byte per interrupt
+
+@assert(offsetof(Redistributor, igroupr0) == 0x080, "GICR_IGROUPR0 is at 0x080")
+@assert(offsetof(Redistributor, isenabler0) == 0x100, "GICR_ISENABLER0 is at 0x100")
+@assert(offsetof(Redistributor, ipriorityr) == 0x400, "GICR_IPRIORITYR is at 0x400")
+
+private const DISTRIBUTOR_BASE: usize = 0x0800_0000
+private const REDISTRIBUTOR_BASE: usize = 0x080A_0000
+private const SGI_FRAME: usize = 0x1_0000
+
+// Each core has a redistributor of its own: two frames, one after another in core order.
+private const REDISTRIBUTOR_STRIDE: usize = 0x2_0000
+private const TYPER_LAST: u64 = 1 << 4          // GICR_TYPER: the last redistributor in the region
+
+// The priority every interrupt VOS enables is given, the middle of the range.
+private const PRIORITY: u32 = 0x80
+
+// What `acknowledge` answers when nothing is pending after all.
+const SPURIOUS: u32 = 1023
+
+// This core's redistributor, found by `init`.
+private var redistributor_base: usize = 0
+
+private distributor() -> *Distributor = ptr_cast(DISTRIBUTOR_BASE)
+private redistributor_control() -> *RedistributorControl = ptr_cast(redistributor_base)
+private redistributor() -> *Redistributor = ptr_cast(redistributor_base + SGI_FRAME)
+
+// MPIDR_EL1's Aff3.Aff2.Aff1.Aff0, in the order GICR_TYPER[63:32] holds them.
+private mpidr_affinity() -> u64
+    val mpidr = read_sysreg("mpidr_el1")
+    ((mpidr >> 8) & 0xff00_0000) | (mpidr & 0xff_ffff)
+
+// The redistributor whose GICR_TYPER affinity is this core's.
+private find_redistributor() -> usize
+    val affinity = mpidr_affinity()
+    var base = REDISTRIBUTOR_BASE
+    loop
+        val control: *RedistributorControl = ptr_cast(base)
+        val typer = control.typer
+        if (typer >> 32) == affinity then return base
+        if (typer & TYPER_LAST) != 0
+            put_str("vos: no GIC redistributor for this core\n")
+            system_off()
+        base += REDISTRIBUTOR_STRIDE
+
+// Switch on the distributor with affinity routing and group 1, wake this core's redistributor, and
+// open its CPU interface to group 1 interrupts of every priority.
+init()
+    val gicd = distributor()
+    gicd.ctlr = gicd.ctlr | CTLR_ARE | CTLR_ENABLE_GRP1
+
+    redistributor_base = find_redistributor()
+    val control = redistributor_control()
+    control.waker = control.waker & ~WAKER_PROCESSOR_SLEEP
+    while (control.waker & WAKER_CHILDREN_ASLEEP) != 0 do ()
+
+    write_sysreg("icc_sre_el1", read_sysreg("icc_sre_el1") | 1)
+    isb()
+    write_sysreg("icc_pmr_el1", 0xff)
+    write_sysreg("icc_igrpen1_el1", 1)
+    isb()
+
+// Enable private interrupt `id` (0-31: an SGI or a PPI) in group 1 on this core's redistributor,
+// which this processor takes as an IRQ.
+enable(id: u32)
+    val gicr = redistributor()
+    val word = usize(id / 4)
+    val shift = (id % 4) * 8
+    gicr.ipriorityr[word] = (gicr.ipriorityr[word] & ~(u32(0xff) << shift)) | (PRIORITY << shift)
+    gicr.igroupr0 = gicr.igroupr0 | (u32(1) << id)
+    gicr.isenabler0 = u32(1) << id
+
+// Take the highest-priority pending interrupt, answering its ID. Its source then waits for
+// `complete` before it can be delivered again.
+acknowledge() -> u32 = u32(read_sysreg("icc_iar1_el1") & 0xff_ffff)
+
+// Signal that interrupt `id` has been handled.
+complete(id: u32)
+    write_sysreg("icc_eoir1_el1", u64(id))
+    isb()

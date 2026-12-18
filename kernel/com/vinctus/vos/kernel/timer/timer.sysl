@@ -1,0 +1,46 @@
+module com.vinctus.vos.kernel.timer
+
+// The EL1 virtual timer of the Arm generic timer. It counts the system counter at `CNTFRQ_EL0`
+// ticks a second and raises private interrupt 27 when its countdown (`CNTV_TVAL_EL0`) reaches zero.
+// The virtual timer is the one both accelerators give the guest: under HVF it is the hypervisor's
+// own, and under TCG with no EL2 its offset is zero, so it runs with the physical counter.
+
+// The timer's interrupt ID at the GIC.
+const IRQ: u32 = 27
+
+// Timer interrupts taken since `start`. The interrupt handler writes it and the boot path polls it,
+// so every access is a real load or store. With the MMU off all memory is Device memory, where
+// `Atomic`'s exclusive load and store fault, and one core needs no more than this.
+var ticks: volatile u64 = 0
+
+// How many counter ticks one period is; set by `start`.
+private var period: u64 = 0
+
+// The system counter's frequency, in Hz.
+private frequency() -> u64 = read_sysreg("cntfrq_el0")
+
+// Count down `count` counter ticks from now; the write also clears a condition already met.
+private set_countdown(count: u64)
+    write_sysreg("cntv_tval_el0", count)
+    isb()
+
+// CNTV_CTL_EL0: bit 0 enables the timer; bit 1 would mask its interrupt.
+private set_control(bits: u64)
+    write_sysreg("cntv_ctl_el0", bits)
+    isb()
+
+// Raise the timer's interrupt `hertz` times a second.
+start(hertz: u64)
+    ticks = 0
+    period = frequency() / hertz
+    set_countdown(period)
+    set_control(1)
+
+// Switch the timer off; its interrupt is no longer raised.
+stop() = set_control(0)
+
+// The timer's interrupt: count it and begin the next period, without which the condition stays met
+// and the interrupt stays raised.
+interrupt()
+    ticks += 1
+    set_countdown(period)

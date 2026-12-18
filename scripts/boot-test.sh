@@ -20,6 +20,8 @@ out=${VOS_OUT:-$root/scratch}
 
 # The lines the boot must print, in order.
 expected=(
+    "vos: 10 timer ticks"
+    "vos: breakpoint trapped"
     "vos: hello"
 )
 
@@ -27,6 +29,9 @@ expected=(
 forbidden=(
     "vos: expected EL1"
     "vos: stopped"
+    "vos: exception"
+    "vos: unexpected interrupt"
+    "vos: no GIC redistributor"
 )
 
 mkdir -p "$out"

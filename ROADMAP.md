@@ -64,6 +64,18 @@ At boot the kernel gives `init` one device handle per device-tree node. A device
 device's MMIO range and binds its interrupt to a port. A driver is an ordinary process looping on
 `receive`.
 
+### Interrupts and the clock
+
+- **The GIC is GICv3**, the only one HVF offers. Its CPU interface is the ICC_* system registers;
+  every interrupt VOS enables is group 1, at one priority.
+- **The clock is the EL1 virtual timer** (PPI 27), which both HVF and TCG give the guest, at 100 Hz.
+- **Until the MMU is on, all memory is Device memory**, where `Atomic`'s exclusive accesses fault.
+  State an interrupt handler shares with the code it interrupts is a `volatile` module variable,
+  which is enough on one core.
+- **A synchronous exception the kernel did not plan for is reported and stops the machine.** The
+  only one it resumes after is its own `brk` of a known immediate; every other `brk` is the
+  compiler's trap after a failed check.
+
 ## User space
 
 | Server | Role |
@@ -136,19 +148,20 @@ user space, as on QNX, so existing C programs can be ported. The kernel knows no
 | # | Milestone | Done when |
 |---|---|---|
 | 0 | Boot, UART, power off | `vos: hello`, QEMU exits ✅ |
-| 1 | Exception vectors, GICv3, timer | Timer ticks reach the kernel |
+| 1 | Exception vectors, GICv3, timer | Timer ticks reach the kernel ✅ |
 | 2 | Kernel objects and a first user task | A user task runs and exits |
 | 3 | IPC | A user-space console server prints for a client and delivers typed input |
 | 4 | `init` | ELF loader, spawn service, device handles, name service |
 | 5 | Storage | `fs` reads and writes KFS over virtio-blk, with mapped-cache reads |
-| 6 | Display | `ramfb` shows a test pattern from user space |
-| 7 | Input | Keyboard and pointer events reach a client |
-| 8 | Compositor | Two client windows, focus and dragging |
-| 9 | SMP | Four cores under one kernel lock, then finer locking |
-| 10 | POSIX layer | A ported C program reads and writes files through yalibc and VOS's platform layer |
-| 11 | Copy-on-write `fork` | A forked child writes to its memory and the parent's copy is unchanged |
-| 12 | `/bin/sh` | dash runs a script with pipes, redirection and `$(...)` |
-| 13 | Signals and terminals | Ctrl-C interrupts a running program; job control in dash |
+| 6 | vsh, native | vsh, built freestanding with `lib/rt` answering the `sysl.process.sys`, `sysl.fs.sys`, `sysl.tty.sys` and related hooks, runs at the console and starts programs through the spawn service, without job control |
+| 7 | Display | `ramfb` shows a test pattern from user space |
+| 8 | Input | Keyboard and pointer events reach a client |
+| 9 | Compositor | Two client windows, focus and dragging |
+| 10 | SMP | Four cores under one kernel lock, then finer locking |
+| 11 | POSIX layer | A ported C program reads and writes files through yalibc and VOS's platform layer |
+| 12 | Copy-on-write `fork` | A forked child writes to its memory and the parent's copy is unchanged |
+| 13 | `/bin/sh` | dash runs a script with pipes, redirection and `$(...)` |
+| 14 | Signals and terminals | Ctrl-C interrupts a running program; job control in dash and in vsh |
 
 ## Layout
 
